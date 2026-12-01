@@ -1,3 +1,4 @@
+import { buildLearnerProfile } from '../lib/learner-profile';
 import { db } from "../lib/db";
 import { buildLearnerInvitationEmail } from "../lib/email-templates";
 import { getErrorMessage } from "../lib/error-utils";
@@ -10,6 +11,7 @@ import {
 	getLearnerRole,
 } from "../lib/learner-helpers";
 import { ensureOrganizationExists } from "../lib/organization-sync";
+import { checkLearnerSeatAvailability } from "../lib/seat-limit";
 import { isValidUUID } from "../lib/validate";
 import type { Env } from "../types";
 
@@ -37,6 +39,7 @@ export async function performCreateLearnerUser(
 	user_id?: string;
 	temp_password?: string;
 	error?: string;
+	errorCode?: string;
 	sync_warning?: string;
 }> {
 	// Validate input
@@ -65,6 +68,11 @@ export async function performCreateLearnerUser(
 	const email = data.email.toLowerCase().trim();
 
 	try {
+		const seatCheck = await checkLearnerSeatAvailability(database, organization_id, 1);
+		if (!seatCheck.allowed) {
+			return { success: false, errorCode: "SEAT_LIMIT_EXCEEDED", error: seatCheck.message };
+		}
+
 		// Check if user already exists
 		const exists = await checkUserExists(database, email);
 		if (exists) {
@@ -257,6 +265,12 @@ export async function performCreateLearnerUser(
 					organization_id,
 					roles: ["learner"],
 					status: "active",
+					learner_profile: buildLearnerProfile({
+						...metadata, name, email,
+						contactNumber: contact_number,
+						enrollmentNumber: enrollment_number,
+						program_id,
+					}),
 				},
 				timestamp: new Date().toISOString(),
 			});

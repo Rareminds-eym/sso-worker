@@ -20,6 +20,31 @@ import { endpointRateLimit } from "./lib/rate-limit";
 import { resolveEffectiveRoles } from "./lib/roles";
 import { mintAccessToken, rotateRefreshToken } from "./lib/session-rotation";
 import { getLteSubscriptionSnapshot } from "./lib/subscription-snapshot";
+import {
+  currentSubscriptionExecution,
+  executeSubscriptionCommerce,
+  executeSubscriptionLifecycle,
+  listPublishedSubscriptionPlans,
+  listSubscriptionExecutions,
+  preparePlanPublication,
+  prepareSubscriptionCreditExecution,
+  prepareSubscriptionRetakeSettlement,
+  publishPlanRevision,
+  readCanonicalPlanInventory,
+  readCreditAuthoringContext,
+  readPlanAuthoringContext,
+  readSubscriptionAudit,
+  stageOrdinaryPlanRevision,
+  subscriptionActionContext,
+  SubscriptionExecutionDenied
+} from "./lib/subscriptions";
+import { AuthoringForbidden, registerSubscriptionCommerceEntryContract } from './lib/subscriptions/authoring';
+import { adoptHybridCatalogOffer, installSubscriptionCatalog, makeSubscriptionCatalogAvailable, retireLegacySubscriptionCatalog } from './lib/subscriptions/catalog-administration';
+import { parseCommerceRequest } from './lib/subscriptions/commerce';
+import { CommerceRejection } from './lib/subscriptions/commerce-persistence';
+import { listPublishedCatalogForAdministration } from './lib/subscriptions/consumers';
+import { publishCommittedSubscription, readPlanSyncInventory } from "./lib/subscriptions/projection-sync";
+import { CatalogValidationError } from './lib/subscriptions/validation';
 import { publishSyncEvent } from "./lib/sync-queue";
 import { handleQueueBatch } from "./queue/queue-router";
 import { performQueueBulkFacultyUpload, performQueueBulkLearnerUpload } from "./routes/bulk-upload";
@@ -30,6 +55,7 @@ import {
   performUpdateHybridSubscription,
 } from "./routes/hybrid-subscription";
 import { performCreateLearnerUser } from "./routes/learner-admission";
+import { checkLearnerSeatAvailability, type SeatAvailability } from "./lib/seat-limit";
 import { performAssignMembershipRole, performCreateMember, performCreateMembership, performUpdateMembershipStatus } from "./routes/membership";
 import { performCreateOrganization, performUpdateOrganization, performUpdateOrganizationDetails } from "./routes/organization";
 import {
@@ -59,6 +85,7 @@ import type {
   GenerateAuthorizationCodeResponse,
 } from "./types/sso-code";
 export { AuthorizationCodeStore } from "./durable-objects/AuthorizationCodeStore";
+export { ZohoApproverAuthority } from "./rpc/zoho-approver-authority";
 
 import { createSsoAuthority } from "./rpc/authority";
 import type {
@@ -80,6 +107,10 @@ import type {
 
 // ─── WorkerEntrypoint ─────────────────────────────────────────
 export class SsoWorker extends WorkerEntrypoint<Env> {
+  // WorkerEntrypoint supplies these at runtime; keep the private binding
+  // contract explicit when local tooling cannot resolve cloudflare:workers.
+  declare protected env: Env;
+  declare protected ctx: ExecutionContext<{}>;
   // ── Scheduled (cron) ──────────────────────────────────────────
   async scheduled(_event: ScheduledEvent): Promise<void> {
     const database = db(this.env);
@@ -91,6 +122,13 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     // Clean up expired sessions to prevent unbounded database growth
     const deletedSessions = await database.rpc<number>("cleanup_expired_sessions");
     console.log(`[SSO] Cleaned up ${deletedSessions} expired session rows`);
+
+    try {
+      await database.rpc<number>('zoho_cleanup_candidate_reviews');
+    } catch {
+      // Older deployments stay operational during an ordered schema rollout.
+      console.error('[SSO] Candidate review cleanup unavailable');
+    }
 
     try {
       const result = await database.rpc<{ count: number }[]>("expire_old_subscriptions");
@@ -781,6 +819,19 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
 
   // ── Transactions ──────────────────────────────────────────────
 
+  async getSubscriptionPaymentFulfillment(data: import('./lib/subscription-payment').SubscriptionPaymentReference): Promise<import('./lib/subscription-payment').SubscriptionPaymentResult | null> {
+    const { readSubscriptionPayment } = await import('./lib/subscription-payment');
+    return readSubscriptionPayment(db(this.env), data);
+  }
+
+  async fulfillSubscriptionPayment(data: import('./lib/subscription-payment').SubscriptionPaymentInput): Promise<import('./lib/subscription-payment').SubscriptionPaymentResult> {
+    const { fulfillSubscriptionPayment } = await import('./lib/subscription-payment');
+    const result = await fulfillSubscriptionPayment(db(this.env), data);
+    if (!result.already_fulfilled) publishSyncEvent(this.env.SYNC_QUEUE, this.ctx,
+      result.is_upgrade ? 'subscription.updated' : 'subscription.created', result.subscription);
+    return result;
+  }
+
   async recordTransaction(data: {
     subscription_id?: string;
     user_id: string;
@@ -930,9 +981,21 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     if (!userId) throw new Error("user_id is required");
 
     const database = db(this.env);
-    const subscription = await database.queryOne<{ plan_id: string }>(
+    let subscription = await database.queryOne<{ plan_id: string }>(
       `subscriptions?user_id=eq.${encodeURIComponent(userId)}&status=in.(active,pending)&order=created_at.desc`,
     );
+
+    // If no direct user subscription, check active organization subscriptions
+    if (!subscription) {
+      const membership = await database.queryOne<{ org_id: string }>(
+        `memberships?user_id=eq.${encodeURIComponent(userId)}&status=eq.active&order=created_at.desc`,
+      );
+      if (membership?.org_id) {
+        subscription = await database.queryOne<{ plan_id: string }>(
+          `subscriptions?organization_id=eq.${encodeURIComponent(membership.org_id)}&status=in.(active,pending)&order=created_at.desc`,
+        );
+      }
+    }
 
     if (!subscription) {
       return { subscription: null, plan: null };
@@ -946,11 +1009,59 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
   }
 
   async syncPlans(): Promise<{ plans: Record<string, unknown>[] }> {
-    const database = db(this.env);
-    const plans = await database.query(
-      "plans?is_active=eq.true&order=display_order.asc",
-    );
-    return { plans: (plans || []) as Record<string, unknown>[] };
+    return { plans: await readPlanSyncInventory(db(this.env)) };
+  }
+
+  /** Private binding inventory for administration; no publication or entitlement decision. */
+  async getSubscriptionCatalogInventory() {
+    return { schemaVersion: 1 as const, plans: await readCanonicalPlanInventory(db(this.env)) };
+  }
+
+  /** Private service transport; the dashboard must authorize the administrator before calling. */
+  async getSubscriptionPlanAuthoringContext(planId: string) {
+    return readPlanAuthoringContext(db(this.env), planId);
+  }
+
+  async getSubscriptionCreditAuthoringContext(planId: string) {
+    return readCreditAuthoringContext(db(this.env), planId);
+  }
+
+  /** Private dashboard transport. A signed/live administrator is required independently of binding access. */
+  async stageSubscriptionPlanRevisionBundle(accessToken: string, bundle: unknown, productId: string, featureDefinitions: unknown) {
+    return stageOrdinaryPlanRevision(this.env, accessToken, bundle, productId, featureDefinitions);
+  }
+
+  async prepareSubscriptionPlanPublication(accessToken: string, planId: string, revisionId: string,
+    productId: string, featureDefinitions: unknown) {
+    return preparePlanPublication(this.env, accessToken, planId, revisionId, productId, featureDefinitions);
+  }
+
+  /** Private dashboard transport; each operation independently requires a signed live platform super_admin. */
+  async installSubscriptionCatalog(accessToken: string, productId: string, request: unknown, featureDefinitions: unknown) {
+    return installSubscriptionCatalog(this.env, accessToken, productId, request, featureDefinitions);
+  }
+  async makeSubscriptionCatalogAvailable(accessToken: string, productId: string, request: unknown, featureDefinitions: unknown) {
+    const result = await makeSubscriptionCatalogAvailable(this.env, accessToken, productId, request, featureDefinitions);
+    if (result.kind === 'available') for (const id of result.receipt.activatedPlanIds) {
+      publishSyncEvent(this.env.SYNC_QUEUE, this.ctx, 'plan.updated', { id });
+    }
+    return result;
+  }
+  async adoptHybridCatalogOffer(accessToken: string, productId: string, request: unknown, featureDefinitions: unknown) {
+    return adoptHybridCatalogOffer(this.env, accessToken, productId, request, featureDefinitions);
+  }
+  async retireLegacySubscriptionCatalog(accessToken: string, productId: string, request: unknown) {
+    const result = await retireLegacySubscriptionCatalog(this.env, accessToken, productId, request);
+    if (result.kind === 'retired') for (const id of result.receipt.retiredPlanIds) {
+      publishSyncEvent(this.env.SYNC_QUEUE, this.ctx, 'plan.updated', { id });
+    }
+    return result;
+  }
+  async publishSubscriptionPlanRevision(accessToken: string, planId: string, revisionId: string,
+    expectedPreviousRevisionId: string | null, productId: string, featureDefinitions: unknown) {
+    const result = await publishPlanRevision(this.env, accessToken, planId, revisionId, expectedPreviousRevisionId, productId, featureDefinitions);
+    if (result.kind === 'published') publishSyncEvent(this.env.SYNC_QUEUE, this.ctx, 'plan.updated', { id: result.receipt.planId });
+    return result;
   }
 
   /**
@@ -1016,6 +1127,100 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     );
 
     return { subscriptions: (subscriptions || []) as Record<string, unknown>[] };
+  }
+
+  async executeSubscriptionLifecycle(accessToken: string, productId: string, operationId: string, request: unknown) {
+    try {
+      const receipt = await executeSubscriptionLifecycle(this.env, accessToken, productId, operationId, request);
+      this.ctx.waitUntil(publishCommittedSubscription(db(this.env), this.env.SYNC_QUEUE, this.ctx, receipt.decision.next.id, 'subscription.updated')
+        .catch(() => console.error('[SUBSCRIPTION_SYNC] Committed lifecycle projection unavailable')));
+      return receipt;
+    }
+    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  async listSubscriptionExecutions(accessToken: string, productId: string, cursor: string | null) {
+    try { return await listSubscriptionExecutions(this.env, accessToken, productId, cursor); }
+    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  /** Private dashboard transport: the same published terms customers see, across audiences, for a live super_admin. */
+  async listPublishedCatalogForAdministration(accessToken: string, productId: string, features: unknown, cursor: string | null) {
+    try { return await listPublishedCatalogForAdministration(this.env, accessToken, productId, features, cursor); }
+    catch (error) {
+      if (error instanceof AuthoringForbidden) return { kind: 'forbidden' as const };
+      if (error instanceof CatalogValidationError) return { kind: 'invalid' as const };
+      throw error;
+    }
+  }
+
+  async listPublishedSubscriptionPlans(accessToken: string, productId: string, features: unknown, cursor: string | null, promoPlanId?: string, priceAdjustmentMinor?: number) {
+    try { return await listPublishedSubscriptionPlans(this.env, accessToken, productId, features, cursor, promoPlanId, priceAdjustmentMinor); }
+    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  async getCurrentSubscriptionExecution(accessToken: string, subscriptionId: string, productId: string) {
+    try { return await currentSubscriptionExecution(this.env, accessToken, subscriptionId, productId); }
+    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  async getSubscriptionActionContext(accessToken: string, subscriptionId: string, productId: string) {
+    try { return await subscriptionActionContext(this.env, accessToken, subscriptionId, productId); }
+    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  async getSubscriptionAudit(accessToken: string, subscriptionId: string, productId: string, cursor: string | null) {
+    try { return await readSubscriptionAudit(this.env, accessToken, subscriptionId, productId, cursor); }
+    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  async prepareSubscriptionRetakeSettlement(accessToken: string, productId: string, request: unknown) {
+    try { return await prepareSubscriptionRetakeSettlement(this.env, accessToken, productId, request); }
+    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  async executeSubscriptionCommerce(accessToken: string, productId: string, operationId: string, request: unknown) {
+    try {
+      const receipt = await executeSubscriptionCommerce(this.env, accessToken, productId, operationId, request);
+      const command = parseCommerceRequest(request);
+      if (['activate', 'settle', 'refund'].includes(command.kind)) {
+        this.ctx.waitUntil(publishCommittedSubscription(db(this.env), this.env.SYNC_QUEUE, this.ctx, command.subscriptionId,
+          command.kind === 'activate' ? 'subscription.created' : 'subscription.updated')
+          .catch(() => console.error('[SUBSCRIPTION_SYNC] Committed commerce projection unavailable')));
+      }
+      return receipt;
+    }
+    catch (error) {
+      if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const };
+      // Deterministic rejections cross the RPC boundary as data; error classes do not survive it.
+      if (error instanceof CommerceRejection) return { kind: 'rejected' as const, reason: error.code };
+      throw error;
+    }
+  }
+
+  /** Private application transport; signed/live commercial administration is checked by the owner. */
+  async registerSubscriptionCommerceEntryContract(accessToken: string, productId: string, contract: unknown) {
+    return registerSubscriptionCommerceEntryContract(this.env, accessToken, productId, contract);
+  }
+
+  async prepareSubscriptionCreditExecution(accessToken: string, productId: string, request: unknown, features: unknown) {
+    try { return await prepareSubscriptionCreditExecution(this.env, accessToken, productId, request, features); }
+    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  /**
+   * Replay guard helper: return the subscription (if any) already recorded for
+   * a Razorpay payment id. Used by org subscription verification so a replayed
+   * verify call converges on the existing fulfilment instead of creating a
+   * second org subscription + second plan allocation.
+   */
+  async getSubscriptionByPayment(paymentId: string): Promise<Record<string, unknown> | null> {
+    if (!paymentId) throw new Error("paymentId is required");
+    const database = db(this.env);
+    const rows = await database.query<Record<string, unknown>>(
+      `subscriptions?razorpay_payment_id=eq.${encodeURIComponent(paymentId)}&select=*&order=created_at.desc&limit=1`,
+    );
+    return (rows && rows[0]) || null;
   }
 
   // ── Career AI credits (30-credit allowance) ─────────────────────────────
@@ -1126,48 +1331,148 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
 
   async recordAddonPurchase(data: {
     user_id: string;
-    feature_key: string;
+    feature_key?: string;
+    price_at_purchase?: number;
+    addon_id?: string;
     billing_period: string;
-    price_at_purchase: number;
-    razorpay_order_id?: string;
-    razorpay_payment_id?: string;
+    amount_minor?: number;
+    currency?: string;
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
     razorpay_signature?: string;
-    start_date?: string;
-    end_date?: string;
+    payment_method?: string;
+    organization_id?: string | null;
+    opportunity_id?: number | null;
+    prepared_purchase_id?: string;
   }): Promise<Record<string, unknown>> {
-    if (!data.user_id || !data.feature_key || !data.billing_period || data.price_at_purchase === undefined) {
-      throw new Error("user_id, feature_key, billing_period, and price_at_purchase are required");
+    let addonId = data.addon_id,
+      amount = data.amount_minor,
+      currency = data.currency;
+    // Preserve the existing internal RPC contract during a staged rollout.
+    // Legacy callers supply the provider-verified major amount; catalog units
+    // determine conversion. New callers send the captured minor amount directly.
+    if (!addonId && data.feature_key) {
+      const addon = await this.getAddonByFeatureKey(data.feature_key);
+      const option = addon.billing_options?.find(
+        (entry: { billing_period: string }) =>
+          entry.billing_period === data.billing_period,
+      );
+      if (!option || data.price_at_purchase === undefined)
+        throw new Error('Captured purchase terms are required');
+      addonId = addon.id;
+      amount = Math.round(data.price_at_purchase * 10 ** option.minor_unit);
+      currency = option.currency;
     }
-
-    const database = db(this.env);
-    const addon = await database.queryOne<{ product_id?: string | null }>(
-      `addon_catalog?feature_key=eq.${encodeURIComponent(data.feature_key)}`,
-    );
-
-    if (!addon) {
-      throw new Error(`Addon not found for feature_key: ${data.feature_key}`);
-    }
-
-    const now = new Date();
-    const endDate = data.billing_period === "annual"
-      ? addMonths(now, 12)
-      : addMonths(now, 1);
-
-    const purchase = await database.mutate("addon_purchases", {
-      user_id: data.user_id,
-      product_id: addon?.product_id || null,
-      feature_key: data.feature_key,
-      billing_period: data.billing_period,
-      price_at_purchase: data.price_at_purchase,
-      razorpay_order_id: data.razorpay_order_id || null,
-      razorpay_payment_id: data.razorpay_payment_id || null,
-      razorpay_signature: data.razorpay_signature || null,
-      status: "active",
-      start_date: data.start_date || now.toISOString(),
-      end_date: data.end_date || endDate.toISOString(),
+    if (!addonId || !Number.isSafeInteger(amount) || !currency)
+      throw new Error('Captured purchase terms are required');
+    return db(this.env).rpc('record_addon_capture', {
+      p_user_id: data.user_id,
+      p_addon_id: addonId,
+      p_billing_period: data.billing_period,
+      p_order_id: data.razorpay_order_id,
+      p_payment_id: data.razorpay_payment_id,
+      p_amount_minor: amount,
+      p_currency: currency,
+      p_signature: data.razorpay_signature || null,
+      p_method: data.payment_method || null,
+      p_organization_id: data.organization_id || null,
+      p_opportunity_id: data.opportunity_id ?? null,
+      p_prepared_purchase_id: data.prepared_purchase_id || null,
     });
+  }
 
-    return purchase as Record<string, unknown>;
+  async activateAddonPurchase(id: string): Promise<void> {
+    const database = db(this.env);
+    const purchase = await database.queryOne<{
+      status: string;
+      razorpay_payment_id: string;
+    }>(`addon_purchases?id=eq.${encodeURIComponent(id)}`);
+    if (!purchase?.razorpay_payment_id)
+      throw new Error('Captured purchase not found');
+    if (purchase.status === 'pending')
+      await database.update(
+        'addon_purchases',
+        { id: `eq.${id}`, status: 'eq.pending' },
+        { status: 'active', updated_at: new Date().toISOString() },
+      );
+  }
+
+  async getAddonCheckout(id: string): Promise<Record<string, unknown> | null> {
+    return db(this.env).rpc('recorded_addon_contract', { p_purchase_id: id });
+  }
+
+  async prepareAddonCheckout(data: {
+    user_id: string;
+    addon_id: string;
+    billing_period: string;
+    organization_id: string | null;
+    opportunity_id: number | null;
+  }): Promise<Record<string, unknown>> {
+    return db(this.env).rpc('prepare_addon_checkout', {
+      p_user_id: data.user_id,
+      p_addon_id: data.addon_id,
+      p_billing_period: data.billing_period,
+      p_organization_id: data.organization_id,
+      p_opportunity_id: data.opportunity_id,
+    });
+  }
+
+  async bindAddonOrder(id: string, orderId: string): Promise<void> {
+    const database = db(this.env);
+    const existing = await database.queryOne<{
+      razorpay_order_id: string | null;
+      status: string;
+    }>(`addon_purchases?id=eq.${encodeURIComponent(id)}`);
+    if (
+      !existing ||
+      (existing.razorpay_order_id && existing.razorpay_order_id !== orderId)
+    )
+      throw new Error('Checkout order conflict');
+    if (!existing.razorpay_order_id)
+      await database.update(
+        'addon_purchases',
+        { id: `eq.${id}`, razorpay_order_id: 'is.null' },
+        { razorpay_order_id: orderId, updated_at: new Date().toISOString() },
+      );
+  }
+
+  async discardUnopenedAddonCheckout(id: string): Promise<void> {
+    await db(this.env).update(
+      'addon_purchases',
+      {
+        id: `eq.${id}`,
+        razorpay_order_id: 'is.null',
+        razorpay_payment_id: 'is.null',
+        status: 'eq.pending',
+      },
+      { status: 'failed', updated_at: new Date().toISOString() },
+    );
+  }
+
+  async getRecordedAddonPurchase(
+    paymentId: string,
+  ): Promise<Record<string, unknown> | null> {
+    return db(this.env).rpc('recorded_addon_contract', {
+      p_payment_id: paymentId,
+    });
+  }
+
+  async getActiveAddonPurchase(
+    userId: string,
+    featureKey: string,
+  ): Promise<Record<string, unknown> | null> {
+    return db(this.env).queryOne(
+      `addon_purchases?user_id=eq.${encodeURIComponent(userId)}&feature_key=eq.${encodeURIComponent(featureKey)}&status=in.(active,grace_period,cancelled)&end_date=gt.${encodeURIComponent(new Date().toISOString())}&limit=1`,
+    );
+  }
+
+  async getPendingAddonPurchase(
+    userId: string,
+    featureKey: string,
+  ): Promise<Record<string, unknown> | null> {
+    return db(this.env).queryOne(
+      `addon_purchases?user_id=eq.${encodeURIComponent(userId)}&feature_key=eq.${encodeURIComponent(featureKey)}&status=eq.pending&order=created_at.asc&limit=1`,
+    );
   }
 
   async recordBundlePurchase(data: {
@@ -1349,7 +1654,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     enrollment_number?: string;
     program_id?: string;
     metadata?: Record<string, unknown>;
-  }): Promise<{ success: boolean; user_id?: string; temp_password?: string; error?: string; sync_warning?: string }> {
+  }): Promise<{ success: boolean; user_id?: string; temp_password?: string; error?: string; errorCode?: string; sync_warning?: string }> {
     return performCreateLearnerUser(this.env, data);
   }
 
@@ -1357,8 +1662,15 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     csv_data: string;
     organization_id: string;
     admin_id: string;
-  }): Promise<{ success: boolean; batch_id?: string; error?: string }> {
+  }): Promise<{ success: boolean; batch_id?: string; error?: string; errorCode?: string }> {
     return performQueueBulkLearnerUpload(this.env, data);
+  }
+
+  async getLearnerSeatAvailability(organizationId: string): Promise<SeatAvailability> {
+    if (!organizationId) {
+      throw new Error("organizationId is required");
+    }
+    return checkLearnerSeatAvailability(db(this.env), organizationId, 0);
   }
 
   async queueBulkFacultyUpload(data: {
@@ -1489,6 +1801,11 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
   async resetPassword(input: Parameters<SsoServiceBinding["resetPassword"]>[0]): Promise<Awaited<ReturnType<SsoServiceBinding["resetPassword"]>>> {
     return createSsoAuthority(this.env, this.ctx).resetPassword(input);
   }
+
+  async revokeAllSessionsForUser(input: Parameters<SsoServiceBinding["revokeAllSessionsForUser"]>[0]): Promise<Awaited<ReturnType<SsoServiceBinding["revokeAllSessionsForUser"]>>> {
+    return createSsoAuthority(this.env, this.ctx).revokeAllSessionsForUser(input);
+  }
+
 
   async getIdentity(input: Parameters<SsoServiceBinding["getIdentity"]>[0]): Promise<Awaited<ReturnType<SsoServiceBinding["getIdentity"]>>> {
     return createSsoAuthority(this.env, this.ctx).getIdentity(input);
@@ -2197,7 +2514,9 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     const result = await performGetAddonByFeatureKey(this.env, featureKey);
 
     if (result.error) {
-      throw new Error(result.error);
+      const err = new Error(result.error);
+      (err as any).status = result.status || (result.error.toLowerCase().includes("not found") ? 404 : 500);
+      throw err;
     }
 
     return result;
@@ -2350,3 +2669,5 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
 }
 
 export default SsoWorker;
+
+export { ZohoCandidateProvisioner } from "./rpc/zoho-candidate-provisioner";
