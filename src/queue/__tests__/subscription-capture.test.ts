@@ -9,6 +9,7 @@ vi.mock('../bulk-import-adapters', () => ({
   learnerBulkImport: { parseMessageType: 'test.parse', createMessageType: 'test.create', itemKey: 'items' },
   handleCreateFacultyBatch: vi.fn(), handleCreateLearnerBatch: vi.fn(),
   handleParseCsvQueue: vi.fn(), handleParseFacultyCsvQueue: vi.fn(),
+  handleCreateTeacherBatch: vi.fn(), handleParseTeacherCsvQueue: vi.fn(),
 }));
 import { routeQueueMessage } from '../queue-router';
 
