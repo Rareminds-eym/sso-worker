@@ -47,7 +47,7 @@ import { publishCommittedSubscription, readPlanSyncInventory } from "./lib/subsc
 import { CatalogValidationError } from './lib/subscriptions/validation';
 import { publishSyncEvent } from "./lib/sync-queue";
 import { handleQueueBatch } from "./queue/queue-router";
-import { performQueueBulkFacultyUpload, performQueueBulkLearnerUpload } from "./routes/bulk-upload";
+import { performQueueBulkFacultyUpload, performQueueBulkLearnerUpload, performQueueBulkTeacherUpload } from "./routes/bulk-upload";
 import {
   performCreateHybridOrganization,
   performCreateHybridSubscription,
@@ -1498,6 +1498,14 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     admin_id: string;
   }): Promise<{ success: boolean; batch_id?: string; error?: string }> {
     return performQueueBulkFacultyUpload(this.env, data);
+  }
+
+  async queueBulkTeacherUpload(data: {
+    csv_data: string;
+    organization_id: string;
+    admin_id: string;
+  }): Promise<{ success: boolean; batch_id?: string; error?: string }> {
+    return performQueueBulkTeacherUpload(this.env, data);
   }
 
   async getBulkUploadStatus(batchId: string): Promise<BatchMetadata | null> {

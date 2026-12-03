@@ -14,8 +14,10 @@ import {
 	BULK_PARSE_MESSAGE_TYPES,
 	handleCreateFacultyBatch,
 	handleCreateLearnerBatch,
+	handleCreateTeacherBatch,
 	handleParseCsvQueue,
 	handleParseFacultyCsvQueue,
+	handleParseTeacherCsvQueue,
 	learnerBulkImport,
 } from "./bulk-import-adapters";
 import type { BatchCreateMessage, CsvParseMessage } from "./bulk-import-handlers";
@@ -74,6 +76,14 @@ const BULK_IMPORT_HANDLERS: Record<string, BulkImportRegistration> = {
 	"create-faculty-batch": {
 		isMessage: (body) => isBatchCreateMessage(body, "faculties"),
 		handle: handleCreateFacultyBatch as unknown as BulkImportRegistration["handle"],
+	},
+	"parse-teacher-csv": {
+		isMessage: isCsvParseMessage,
+		handle: handleParseTeacherCsvQueue as unknown as BulkImportRegistration["handle"],
+	},
+	"create-teacher-batch": {
+		isMessage: (body) => isBatchCreateMessage(body, "teachers"),
+		handle: handleCreateTeacherBatch as unknown as BulkImportRegistration["handle"],
 	},
 };
 
