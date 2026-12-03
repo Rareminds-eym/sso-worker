@@ -438,4 +438,15 @@ describe('subscription execution owner authority', () => {
     expect((await readSubscriptionExecution(env, 'signed', subscription, product)).actorId).toBe(actor);
   });
 
+  it('allows active educational org learners to read subscription context while denying consume or cancel', async () => {
+    live = { membership_status: 'active', roles: ['learner'] };
+    row = { id: subscription, user_id: actor, organization_id: org, is_organization_subscription: true, product_id: product,
+      metadata: { subscription_execution: { audience: 'school', subscriptionEndsAt: now + 2000 } } };
+    canonical = { ...canonical, audiences: ['school'] };
+    io.lifecycle.mockResolvedValue({ state: { ...state(), subject: { kind: 'organization', id: org } }, policy: policy(), activatedAt: now - 1000 });
+    expect((await readSubscriptionExecution(env, 'signed', subscription, product, 'read')).subject).toEqual({ kind: 'organization', id: org });
+    await expect(readSubscriptionExecution(env, 'signed', subscription, product, 'consume')).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
+    await expect(readSubscriptionExecution(env, 'signed', subscription, product, 'cancel')).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
+  });
+
 });

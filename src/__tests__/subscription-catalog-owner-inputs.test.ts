@@ -165,4 +165,15 @@ describe('approved catalog owner inputs', () => {
     expect(() => compile('brd:10:5', bad({ selfServeStartingAt: { ...inputsJson.selfServeStartingAt, 'brd:6:2': { priceId: '00000000-0000-4000-8000-000000000001' } } }))).not.toThrow();
     expect(() => compile('brd:6:2', bad({ selfServeStartingAt: { ...inputsJson.selfServeStartingAt, 'brd:6:2': { priceId: '00000000-0000-4000-8000-000000000001' } } }))).toThrow('only starting-at');
   });
+  it('grants learner read-only execution access on educational B2B plans while reserving write/commerce for staff', () => {
+    for (const ref of ['brd:7:2', 'brd:8:2', 'brd:9:2']) {
+      const { configuration } = resolveCatalogOwnerContract(catalog.profiles.find(p => p.reference === ref)!,
+        profiles.find(p => p.reference === ref)!, inputs, catalog.currency);
+      const roles = (configuration.subscription_execution as { operationRoles: Record<string, string[]> }).operationRoles;
+      expect(roles.read).toContain('learner');
+      expect(roles.consume).not.toContain('learner');
+      expect(roles.cancel).not.toContain('learner');
+      expect(roles.upgrade).not.toContain('learner');
+    }
+  });
 });
