@@ -177,8 +177,13 @@ export function resolveCatalogOwnerContract(source: BrdCatalogProfile, saved: Sa
   const unique = (values: readonly string[]) => [...new Set(values)];
   const managerRoles = unique(owners.flatMap(owner => owner.managerRoles));
   const memberRoles = unique(owners.flatMap(owner => owner.memberRoles));
+  const includeLearnerRead = audiences.some(audience => audience === 'school' || audience === 'college' || audience === 'university');
   const operationRoles = Object.fromEntries(inputs.managerOperations.map(operation =>
-    [operation, unique([...managerRoles, ...(inputs.memberOperations.includes(operation) ? memberRoles : [])])]));
+    [operation, unique([
+      ...managerRoles,
+      ...(inputs.memberOperations.includes(operation) ? memberRoles : []),
+      ...(operation === 'read' && includeLearnerRead ? inputs.managedLearnerRoles : []),
+    ])]));
   const credits = record(bundle.includedCredits, 'ownerInputs.credits', ['schemaVersion', 'id', 'revisionId', 'funding', 'rules']);
   const rules = array(credits.rules, 'ownerInputs.rules').map(value => record(value, 'ownerInputs.rule', value && typeof value === 'object' ? Object.keys(value) : []));
   const recipientRoles = Object.fromEntries(rules.filter(rule => rule.recipient === 'managed_learner')

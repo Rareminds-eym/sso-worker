@@ -88,7 +88,11 @@ export function buildHybridCatalogOffer(offer: HybridOfferConfiguration, inputs:
       retake: { ...policy.assessments.retake } },
     subscription_commerce_eligibility: { schemaVersion: 1, bindings: offer.audiences.map((audience, index) => ({ audience, subjectKind: owners[index].subjectKind, roles: [...owners[index].managerRoles] })) },
     subscription_execution: { schemaVersion: 1, recipientRoles: {}, consumptionTariffs: [],
-      operationRoles: Object.fromEntries(inputs.managerOperations.map(operation => [operation, unique([...managerRoles, ...(inputs.memberOperations.includes(operation) ? memberRoles : [])])])) },
+      operationRoles: Object.fromEntries(inputs.managerOperations.map(operation => [operation, unique([
+        ...managerRoles,
+        ...(inputs.memberOperations.includes(operation) ? memberRoles : []),
+        ...(operation === 'read' && audiences.some(a => a === 'school' || a === 'college' || a === 'university') ? inputs.managedLearnerRoles : []),
+      ])])) },
     subscription_presentation: { schemaVersion: 1, priceLabel: 'exact', taxInclusive: false, badge: null, copy: { ...offer.copy, highlights: [...offer.copy.highlights] } },
   };
   const plan = { id: planId, code: identities.targetCode, productId };

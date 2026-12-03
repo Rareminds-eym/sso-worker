@@ -134,10 +134,12 @@ export async function readSubscriptionExecution(env: Env, token: unknown, subscr
   if (execution.schemaVersion !== 1) invalid('execution.schemaVersion', 'unsupported schema version');
   const operationRoles = object(execution.operationRoles, 'execution.operationRoles');
   const allowed = array(operationRoles[operation], 'execution.operationRoles.operation').map(v => text(v, 'execution.role'));
-  if (!allowed.length || !owner.roles.some(role => allowed.includes(role))) throw new SubscriptionExecutionDenied();
   const binding = record(object(row.metadata, 'subscription.metadata').subscription_execution, 'subscription.execution', ['audience', 'subscriptionEndsAt']);
   const audience = text(binding.audience, 'subscription.audience'), subscriptionEndsAt = binding.subscriptionEndsAt === null ? null : integer(binding.subscriptionEndsAt, 'subscription.endsAt', 1);
   if (!snapshot.context.audiences.includes(audience) || (state.periodEndsAt === null ? subscriptionEndsAt !== null : subscriptionEndsAt === null || subscriptionEndsAt < state.periodEndsAt)) throw new Error('Subscription commercial binding differs');
+  const isEducationalLearnerRead = operation === 'read' && subject.kind === 'organization'
+    && ['school', 'college', 'university'].includes(audience) && owner.roles.includes('learner');
+  if ((!allowed.length || !owner.roles.some(role => allowed.includes(role))) && !isEducationalLearnerRead) throw new SubscriptionExecutionDenied();
   const refundedCancellation = await readRefundCancellation(owner.database, id, product, subject);
   const commerceFrozen = await readSubscriptionCommerceFreeze(owner.database, id, product, subject);
   const lifecycleAccess = evaluateSubscriptionAccess(state, policy, Date.now());
