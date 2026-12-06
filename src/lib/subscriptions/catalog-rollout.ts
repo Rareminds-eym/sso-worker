@@ -6,7 +6,7 @@ import { validatePlanIdentity } from './catalog';
 import { loadCatalogOwnerInputs, validateFreeEntryTerms } from './catalog-owner-inputs';
 import { validateCreditAuthoringContext } from './credit-authoring-context';
 import type { CreditPolicyRegistry } from './credit-policy';
-import { validatePlanPublicationCompleteness } from './publication-readiness';
+import { publicationPresentationKeys, readSalesStartingPrice, validatePlanPublicationCompleteness } from './publication-readiness';
 import type { PlanRevisionBundle } from './revision-bundle';
 import { array, choice, integer, invalid, record, text, uuid } from './validation';
 
@@ -69,6 +69,17 @@ export interface CatalogProfileProposal {
   readonly bundle: unknown;
 }
 
+/** The BRD gives free recruiter invitations a yearly allowance without a billing period. */
+export function isUnbilledYearlyInvite(source: BrdCatalogProfile, cell: BrdCatalogProfile['cells'][number]) {
+  return source.price.amountMinor === 0 && source.price.intervalUnit === null
+    && cell.label === 'Candidate invites' && /^[\d,]+\/year$/.test(cell.text);
+}
+
+export function isPaidAnnualRecruiterCredit(source: BrdCatalogProfile, cell: BrdCatalogProfile['cells'][number]) {
+  return source.section === 10 && source.price.intervalUnit === 'year' && source.price.kind === 'fixed' && source.price.amountMinor > 0
+    && /^[\d,]+\/year$/.test(cell.text);
+}
+
 export interface CatalogContractOwner {
   readonly context: PlanAuthoringContext;
   readonly configuration: Record<string, unknown>;
@@ -127,10 +138,17 @@ export function materializeCatalogContract(source: BrdCatalogProfile, proposal: 
     if (!configuredPool || configuredPool.featureKey !== rule.featureKey || configuredPool.recipient !== rule.recipient) invalid('rollout.poolKey', 'owner configuration must bind the exact recipient pool');
     if (rule.recipient === 'managed_learner') roles(recipientRoles[poolKey], `rollout.recipientRoles.${poolKey}`);
     const cadence = record(rule.cadence, 'rollout.cadence', ['kind', 'timePolicyId']);
-    if (cadence.kind !== 'monthly') return rule;
+    const yearlyInvite = source.cells.some((cell, index) =>
+      isUnbilledYearlyInvite(source, cell) && proposal.cells[index]?.featureKeys.includes(configuredPool.featureKey));
+    if (source.cells.some((cell, index) => isPaidAnnualRecruiterCredit(source, cell)
+      && proposal.cells[index]?.featureKeys.includes(configuredPool.featureKey))) {
+      return { ...rule, expiry: { kind: 'allocation_period_end' } };
+    }
+    if (cadence.kind !== 'monthly' && !yearlyInvite) return rule;
     const timePolicyId = uuid(owner.monthlyTimePolicyId, 'rollout.monthlyTimePolicyId');
     if (!registry.timePolicyIds.has(timePolicyId) || !creditContext.credit.timePolicies.some(policy => policy.id === timePolicyId)) invalid('rollout.monthlyTimePolicyId', 'registered configured calendar required');
-    if (cadence.timePolicyId !== null && cadence.timePolicyId !== timePolicyId) invalid('rollout.monthlyTimePolicyId', 'saved calendar cannot be silently replaced');
+    if ((cadence.kind === 'monthly' || cadence.kind === 'yearly') && cadence.timePolicyId !== null && cadence.timePolicyId !== timePolicyId) invalid('rollout.monthlyTimePolicyId', 'saved calendar cannot be silently replaced');
+    if (yearlyInvite) return { ...rule, cadence: { kind: 'yearly', timePolicyId }, expiry: { kind: 'allocation_period_end' } };
     return { ...rule, cadence: { kind: 'monthly', timePolicyId } };
   });
   const tariffScopes = new Set<string>();
@@ -241,9 +259,11 @@ export function compileCatalogProfile(source: BrdCatalogProfile, proposal: Catal
             || (expected !== null && (quantity.kind !== 'finite' || quantity.value !== expected))) invalid('rollout.quantity', 'source allocation differs');
         };
         checkQuantity(primary[0].quantity, expected);
-        const primaryCadence = /\/month/.test(sourceCell.text) && !institutional ? 'monthly' : /trial/.test(sourceCell.text) ? 'activation' : 'subscription_period';
+        const primaryCadence = isUnbilledYearlyInvite(source, sourceCell) ? 'yearly'
+          : /\/month/.test(sourceCell.text) && !institutional ? 'monthly' : /trial/.test(sourceCell.text) ? 'activation' : 'subscription_period';
         if (primary[0].cadence.kind !== primaryCadence || primary[0].rollover.kind !== 'none'
-          || primary[0].expiry.kind !== (primaryCadence === 'monthly' ? 'allocation_period_end' : 'subscription_end')) invalid('rollout.cadence', 'source credit period differs');
+          || primary[0].expiry.kind !== (primaryCadence === 'monthly' || primaryCadence === 'yearly' || isPaidAnnualRecruiterCredit(source, sourceCell)
+            ? 'allocation_period_end' : 'subscription_end')) invalid('rollout.cadence', 'source credit period differs');
         if (learner || customLearner) {
           const managed = rules.filter(rule => rule.recipient === 'managed_learner');
           if (managed.length !== 1 || managed[0].cadence.kind !== 'monthly' || managed[0].expiry.kind !== 'allocation_period_end'
@@ -262,13 +282,19 @@ export function compileCatalogProfile(source: BrdCatalogProfile, proposal: Catal
     if (entry.validity !== 'owner_contract_required') validateFreeEntryTerms({ validity: entry.validity, durationDays: entry.durationDays }, 'rollout.entry');
   } else if (source.price.kind === 'starting_at') {
     const presentation = ownerConfiguration.subscription_presentation === undefined ? null
-      : record(ownerConfiguration.subscription_presentation, 'rollout.presentation', ['schemaVersion', 'priceLabel', 'taxInclusive', 'badge', 'copy']);
+      : record(ownerConfiguration.subscription_presentation, 'rollout.presentation', publicationPresentationKeys);
     if (bundle.draft.purchaseMode === 'self_service' && presentation?.schemaVersion === 1 && presentation.priceLabel === 'starting_at') {
       // Approved self-serve "From" price: one exact charge at the advertised floor for the stated included capacity.
       if (bundle.draft.prices.length !== 1) invalid('rollout.price', 'self-serve starting-at terms require one explicit option');
       const price = bundle.draft.prices[0];
       if (price.amountMinor !== source.price.amountMinor || price.intervalUnit !== source.price.intervalUnit || price.intervalCount !== 1 || price.quantityBasis !== 'subscription') invalid('rollout.price', 'self-serve starting-at price or counting basis differs');
-    } else if (bundle.draft.purchaseMode !== 'contact_sales' || bundle.draft.prices.length) invalid('rollout.price', 'starting-at terms require negotiated contract, never a fabricated exact charge');
+    } else {
+      const display = readSalesStartingPrice(presentation ?? undefined);
+      if (bundle.draft.purchaseMode !== 'contact_sales' || bundle.draft.prices.length
+        || !display || display.amountMinor !== source.price.amountMinor || display.intervalUnit !== source.price.intervalUnit) {
+        invalid('rollout.price', 'negotiated starting price must match the source without creating a checkout price');
+      }
+    }
   } else {
     if (source.price.intervalUnit === null) invalid('rollout.price', 'free duration requires an explicit owner decision');
     if (bundle.draft.prices.length !== 1) invalid('rollout.price', 'source price requires one explicit option');

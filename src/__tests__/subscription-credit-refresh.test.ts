@@ -28,6 +28,30 @@ const calendar = (patch: Record<string, unknown> = {}) => [{ id: id(6), timeZone
   monthDayOverflow: 'clamp', ambiguousTime: 'reject', nonexistentTime: 'reject', ...patch }];
 
 describe('bounded included credit refresh preparation, no allocation authority', () => {
+  it('refreshes a perpetual monthly rule only for the current unexpired window', async () => {
+    const perpetual = context({ subscriptionEndsAt: null, periodEndsAt: null });
+    const page = await prepareIncludedCreditRefresh(bundle(), registry, perpetual, calendar());
+    expect(page.occurrences).toHaveLength(1);
+    expect(page.occurrences[0]).toMatchObject({ startsAt: perpetual.now, quantity: 10,
+      endsAt: at('2026-04-30T12:34:56.789Z'), expiresAt: at('2026-04-30T12:34:56.789Z') });
+    expect(page.nextCursor).toBeNull();
+    expect(await prepareIncludedCreditRefresh(bundle(), registry, perpetual, calendar())).toEqual(page);
+  });
+  it('does not infer annual resets for subscription-period rules without a finite period', async () => {
+    const perpetual = context({ subscriptionEndsAt: null, periodEndsAt: null });
+    const terms = bundle({ cadence: { kind: 'subscription_period' } });
+    await expect(prepareIncludedCreditRefresh(terms, registry, perpetual, calendar()))
+      .rejects.toThrow('non-monthly allocation requires a finite subscription period');
+  });
+  it('refreshes only the new yearly grant at the exact perpetual anniversary', async () => {
+    const terms = bundle({ cadence: { kind: 'yearly', timePolicyId: id(6) } });
+    const now = at('2027-01-31T12:34:56.789Z');
+    const perpetual = context({ subscriptionEndsAt: null, periodEndsAt: null, now });
+    const page = await prepareIncludedCreditRefresh(terms, registry, perpetual, calendar());
+    expect(page.nextCursor).toBeNull();
+    expect(page.occurrences).toHaveLength(1);
+    expect(page.occurrences[0]).toMatchObject({ startsAt: now, endsAt: at('2028-01-31T12:34:56.789Z') });
+  });
   it('skips expired months, includes the exact due instant and stops before future grants', async () => {
     const page = await prepareIncludedCreditRefresh(bundle(), registry, context(), calendar());
     expect(page.occurrences).toHaveLength(1);

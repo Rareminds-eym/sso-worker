@@ -2,6 +2,8 @@
   "schemaVersion": 1,
   "source": ".kiro/specs/subscription-entitlement-completion (user decisions 2026-11-20/21)",
   "quoteValidityMs": 1800000,
+  "contactUnlockTariff": { "amount": 1, "spendingOrder": "expires_first" },
+  "jobBoostTariff": { "amount": 1, "spendingOrder": "expires_first" },
   "paidLifecycle": {
     "id": "ed485367-7184-4e63-ace1-06682caa1301",
     "version": 1,

@@ -148,13 +148,11 @@ export async function readSubscriptionExecution(env: Env, token: unknown, subscr
     access: refundedCancellation ? 'suspended' as const : commerceFrozen && lifecycleAccess === 'full' ? 'read_only' as const : lifecycleAccess };
 }
 
-/** Rules travel from the retained canonical revision; applications own action execution. */
-export async function subscriptionActionContext(env: Env, token: unknown, subscriptionId: unknown, productId: unknown) {
-  const context = await readSubscriptionExecution(env, token, subscriptionId, productId);
-  const configured = record(context.configuration.subscription_actions, 'actions', ['schemaVersion', 'bindings']);
+export function readSubscriptionActionBindings(value: unknown) {
+  const configured = record(value, 'actions', ['schemaVersion', 'bindings']);
   if (configured.schemaVersion !== 1) invalid('actions.schemaVersion', 'unsupported schema version');
   const seen = new Set<string>();
-  const bindings = array(configured.bindings, 'actions.bindings').map(value => {
+  return array(configured.bindings, 'actions.bindings').map(value => {
     const binding = record(value, 'actions.binding', ['actionKey', 'featureKey', 'mode', 'assessmentCategory', 'paymentRequired', 'acceptedValues', 'quota']);
     const actionKey = text(binding.actionKey, 'actions.actionKey');
     const result = {
@@ -177,6 +175,12 @@ export async function subscriptionActionContext(env: Env, token: unknown, subscr
     if (result.mode === 'read' && (result.quota || result.paymentRequired === true)) invalid('actions.binding', 'read actions cannot charge or reserve quota');
     return result;
   });
+}
+
+/** Rules travel from the retained canonical revision; applications own action execution. */
+export async function subscriptionActionContext(env: Env, token: unknown, subscriptionId: unknown, productId: unknown) {
+  const context = await readSubscriptionExecution(env, token, subscriptionId, productId);
+  const bindings = readSubscriptionActionBindings(context.configuration.subscription_actions);
   return { schemaVersion: 1 as const, actorId: context.actorId, state: context.state, access: context.access,
     audience: context.audience, activatedAt: context.activatedAt, subscriptionEndsAt: context.subscriptionEndsAt,
     actions: { schemaVersion: 1 as const, bindings } };
@@ -262,13 +266,30 @@ async function historicalCreditContext(context: Awaited<ReturnType<typeof readSu
     execution };
 }
 
+const recruiterResourceCreditActions = new Set(['recruiter.contact.unlock', 'recruiter.job.boost']);
+
+function assertResourceCreditAction(context: Awaited<ReturnType<typeof readSubscriptionExecution>>, actionKey: string, featureKey: string) {
+  if (context.subject.kind !== 'organization' || context.audience !== 'recruitment'
+    || !recruiterResourceCreditActions.has(actionKey)) throw new SubscriptionExecutionDenied();
+  const bindings = readSubscriptionActionBindings(context.configuration.subscription_actions);
+  if (!bindings.some(binding => binding.mode === 'write' && binding.actionKey === actionKey && binding.featureKey === featureKey)) {
+    throw new SubscriptionExecutionDenied();
+  }
+}
+
 export async function prepareSubscriptionCreditExecution(env: Env, token: unknown, productId: unknown, input: unknown, features: unknown) {
   const request = record(input, 'credit', ['kind', 'subscriptionId', 'recipientId', 'ruleId', 'occurrenceIndex', 'actionKey', 'poolKey', 'operationId', 'revisionId', 'cursor']);
-  const kind = choice(request.kind, 'credit.kind', ['allocate', 'refresh', 'consume', 'usage', 'replay', 'allocation_replay', 'history', 'history_pools']);
-  if (kind !== 'refresh' && Object.hasOwn(request, 'cursor')) invalid('credit.cursor', 'refresh only');
+  // Resource variants are invoked only over the trusted binding by the resource owner.
+  const kind = choice(request.kind, 'credit.kind', ['allocate', 'refresh', 'consume', 'usage', 'replay', 'allocation_replay', 'history', 'history_pools',
+    'resource_refresh', 'resource_consume']);
+  const refreshing = kind === 'refresh' || kind === 'resource_refresh';
+  if (!refreshing && Object.hasOwn(request, 'cursor')) invalid('credit.cursor', 'refresh only');
   const historical = kind === 'history' || kind === 'history_pools';
   if (!historical && Object.hasOwn(request, 'revisionId')) invalid('credit.revisionId', 'historical reads only');
-  const context = await readSubscriptionExecution(env, token, request.subscriptionId, productId, historical || kind === 'usage' ? 'read' : kind === 'replay' ? 'consume' : kind === 'allocation_replay' || kind === 'refresh' ? 'allocate' : kind);
+  const operation = historical || kind === 'usage' ? 'read'
+    : kind === 'replay' || kind === 'resource_refresh' || kind === 'resource_consume' ? 'consume'
+    : kind === 'allocation_replay' || kind === 'refresh' ? 'allocate' : kind;
+  const context = await readSubscriptionExecution(env, token, request.subscriptionId, productId, operation);
   if (historical) {
     if (context.access === 'suspended') throw new SubscriptionExecutionDenied();
     const allowed = kind === 'history_pools' ? ['kind', 'subscriptionId', 'revisionId'] : ['kind', 'subscriptionId', 'revisionId', 'poolKey', 'recipientId'];
@@ -289,8 +310,9 @@ export async function prepareSubscriptionCreditExecution(env: Env, token: unknow
   if (context.refundedCancellation || (context.policy.readOnlyDurationMs !== undefined && context.access === 'suspended')) throw new SubscriptionExecutionDenied();
   if (kind !== 'usage' && kind !== 'replay' && kind !== 'allocation_replay' && context.access !== 'full') throw new SubscriptionExecutionDenied();
   const common = { productId: context.productId, subscriptionId: context.state.id };
-  if (kind === 'allocate' || kind === 'allocation_replay' || kind === 'refresh') {
-    if (['actionKey', 'poolKey', 'operationId'].some(k => Object.hasOwn(request, k))) invalid('credit', 'fields do not apply to allocation');
+  if (kind === 'allocate' || kind === 'allocation_replay' || refreshing) {
+    if (['poolKey', 'operationId'].some(k => Object.hasOwn(request, k))
+      || (kind !== 'resource_refresh' && Object.hasOwn(request, 'actionKey'))) invalid('credit', 'fields do not apply to allocation');
     // The occurrence reader resolves the exact rule from the retained immutable bundle.
     const ruleId = uuid(request.ruleId, 'credit.ruleId');
     const credit = validateCreditAuthoringContext(context.authoringContext, context.configuration);
@@ -300,14 +322,22 @@ export async function prepareSubscriptionCreditExecution(env: Env, token: unknow
     const rule = staged.bundle.includedCredits.rules.find(value => value.id === ruleId);
     if (!rule) invalid('credit.ruleId', 'published allocation rule unavailable');
     const { recipient, pool } = await recipientFor(context, rule.poolKey, request.recipientId);
-    if (kind === 'refresh') {
+    if (refreshing) {
       if (Object.hasOwn(request, 'occurrenceIndex')) invalid('credit.refresh', 'refresh derives due occurrences');
+      if (kind === 'resource_refresh') {
+        assertResourceCreditAction(context, text(request.actionKey, 'credit.actionKey'), pool.featureKey);
+        if (recipient.kind !== 'organization' || request.cursor !== null || !rule.audiences.includes(context.audience)
+          || rule.cadence.kind !== 'subscription_period' || rule.expiry.kind !== 'allocation_period_end'
+          || rule.quantity.kind !== 'finite' || rule.quantity.value === 0) {
+          throw new SubscriptionExecutionDenied();
+        }
+      }
       const page = await prepareIncludedCreditRefresh(staged.bundle, registry,
         { ...common, planId: context.state.planId, revisionId: context.state.revisionId, ruleId, audience: context.audience,
           recipient, activatedAt: context.activatedAt, subscriptionEndsAt: context.subscriptionEndsAt,
           periodStartsAt: context.state.periodStartsAt, periodEndsAt: context.state.periodEndsAt,
           cursor: request.cursor === null ? 0 : integer(request.cursor, 'credit.cursor'), now: Date.now() }, credit.credit.timePolicies);
-      return { kind, actorId: context.actorId, ...page };
+      return { kind: 'refresh' as const, actorId: context.actorId, ...page };
     }
     const occurrence = await preparePublishedIncludedCreditOccurrence(context.database, context.state.planId,
       context.state.revisionId, context.productId, features, { ...common, planId: context.state.planId, revisionId: context.state.revisionId,
@@ -326,6 +356,12 @@ export async function prepareSubscriptionCreditExecution(env: Env, token: unknow
     return { kind, actorId: context.actorId, scope };
   }
   const actionKey = text(request.actionKey, 'credit.actionKey');
+  if (kind === 'resource_consume') {
+    if (recipient.kind !== 'organization') throw new SubscriptionExecutionDenied();
+    assertResourceCreditAction(context, actionKey, pool.featureKey);
+  } else if (recruiterResourceCreditActions.has(actionKey)) {
+    throw new SubscriptionExecutionDenied();
+  }
   if (kind === 'replay') return { kind, actorId: context.actorId, scope, actionKey,
     operationId: uuid(request.operationId, 'credit.operationId') };
   const tariffs = array(context.execution.consumptionTariffs, 'execution.consumptionTariffs').map(value =>
@@ -334,7 +370,7 @@ export async function prepareSubscriptionCreditExecution(env: Env, token: unknow
   if (matches.length !== 1) invalid('execution.tariff', 'action requires exactly one explicit tariff');
   const tariff = matches[0], amount = integer(tariff.amount, 'execution.tariff.amount', 1);
   if (amount > 2147483647) invalid('execution.tariff.amount', 'outside ledger integer range');
-  return { kind, actorId: context.actorId, command: { ...scope, operationId: uuid(request.operationId, 'credit.operationId'), amount,
+  return { kind: 'consume' as const, actorId: context.actorId, command: { ...scope, operationId: uuid(request.operationId, 'credit.operationId'), amount,
     actionKey, spendingOrder: choice(tariff.spendingOrder, 'execution.tariff.spendingOrder', ['expires_first', 'oldest_first']) } };
 }
 

@@ -54,6 +54,37 @@ describe('owner-authorized refresh through the existing private credit RPC', () 
     await expect(prepareSubscriptionCreditExecution(env, 'signed', product, { ...request(), cursor: 1 }, [])).rejects.toThrow('refresh only');
     expect(io.refresh).not.toHaveBeenCalled();
   });
+
+  it.each(['recruiter.contact.unlock', 'recruiter.job.boost'])('prepares %s without granting generic allocation or standalone debit', async actionKey => {
+    const audience = 'recruitment';
+    canonical.audiences = [audience];
+    row = { ...row, is_organization_subscription: true, organization_id: org,
+      metadata: { subscription_execution: { audience, subscriptionEndsAt: now + 2000 } } };
+    io.lifecycle.mockResolvedValue({ state: { ...state(), subject: { kind: 'organization', id: org } },
+      policy: policy(), activatedAt: now - 1000 });
+    settings().subscription_credit_authoring = { schemaVersion: 1,
+      pools: [{ key: 'synthetic_pool', featureKey: 'synthetic_credit', recipient: 'organization', audiences: [audience] }], timePolicies: [] };
+    settings().subscription_execution = { schemaVersion: 1, operationRoles: { consume: ['configured_role'] },
+      recipientRoles: {}, consumptionTariffs: [{ actionKey, poolKey: 'synthetic_pool', featureKey: 'synthetic_credit', amount: 1, spendingOrder: 'expires_first' }] };
+    settings().subscription_actions = { schemaVersion: 1, bindings: [{ actionKey, featureKey: 'synthetic_credit', mode: 'write' }] };
+    io.bundle.mockResolvedValue({ bundle: { draft: { plan: { id: plan } }, includedCredits: { rules: [{
+      id: ruleId, poolKey: 'synthetic_pool', audiences: [audience], cadence: { kind: 'subscription_period' },
+      quantity: { kind: 'finite', value: 7 }, expiry: { kind: 'allocation_period_end' },
+    }] } } });
+    const page = { occurrences: [], nextCursor: null };
+    io.refresh.mockResolvedValue(page);
+    const debit = { ...request(), actionKey, recipientId: org };
+    const due = { ...refresh(), recipientId: org };
+    await expect(prepareSubscriptionCreditExecution(env, 'signed', product, debit, features)).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
+    await expect(prepareSubscriptionCreditExecution(env, 'signed', product, due, features)).rejects.toThrow();
+    await expect(prepareSubscriptionCreditExecution(env, 'signed', product, { ...debit, kind: 'resource_consume' }, features))
+      .resolves.toMatchObject({ kind: 'consume', command: { actionKey, amount: 1, recipient: { kind: 'organization', id: org } } });
+    await expect(prepareSubscriptionCreditExecution(env, 'signed', product, { ...due, kind: 'resource_refresh', actionKey }, features))
+      .resolves.toEqual({ kind: 'refresh', actorId: actor, ...page });
+    await expect(prepareSubscriptionCreditExecution(env, 'signed', product,
+      { ...due, kind: 'resource_refresh', actionKey, recipientId: actor }, features)).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
+    expect(io.refresh).toHaveBeenCalledTimes(1);
+  });
 });
 beforeEach(() => {
   vi.resetAllMocks(); vi.spyOn(Date, 'now').mockReturnValue(now);

@@ -27,6 +27,8 @@ function candidate(): CatalogProfileProposal {
 }
 function realProfileOwner(saved: typeof proposal.profiles[number]) {
   const calendarId = '60000000-0000-4000-8000-000000000001';
+  const catalog = loadBrdCatalog();
+  const sourcePrice = catalog.profiles.find(profile => profile.reference === saved.reference)!.price;
   const draft = saved.bundle.draft;
   const registry: CreditPolicyRegistry = {
     catalog: { productIds: new Set([draft.plan.productId]), audienceKeys: new Set(draft.audiences),
@@ -38,6 +40,11 @@ function realProfileOwner(saved: typeof proposal.profiles[number]) {
     timePolicyIds: new Set([calendarId]), rolloverApprovalIds: new Set(), expiryApprovalIds: new Set(),
   };
   const configuration = { ...saved.proposedOwnerConfiguration,
+    ...(sourcePrice.kind === 'starting_at' ? { subscription_presentation: {
+      schemaVersion: 1, priceLabel: 'starting_at', taxInclusive: false, badge: null,
+      salesStartingPrice: { currency: catalog.currency.code, minorUnit: catalog.currency.minorUnit,
+        amountMinor: sourcePrice.amountMinor, intervalUnit: sourcePrice.intervalUnit },
+    } } : {}),
     ...(draft.purchaseMode === 'free' ? { subscription_lifecycle: {
       id: '70000000-0000-4000-8000-000000000001', version: 1, productId: draft.plan.productId,
       billing: 'not_applicable', graceDurationMs: 150, readOnlyDurationMs: 900,

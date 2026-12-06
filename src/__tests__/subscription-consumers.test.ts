@@ -144,6 +144,47 @@ describe('subscription consumer discovery using production owner readers and iso
     expect(result.tax).toEqual({ kind: 'gst', rateBasisPoints: 1800, priceDisplay: 'exclusive' });
     expect(io.query.mock.calls.some(([path]) => path.startsWith('plans?'))).toBe(false);
   });
+  it('publishes additional assignment eligibility but rejects a term attached to the wrong grant', async () => {
+    const key = 'course_lte_assignments';
+    staged.draft.features[0].key = key;
+    event.configuration.subscription_publication.requiredFeatureKeys = [key];
+    Object.assign(event.configuration.subscription_presentation, { addOnFeatureKeys: [key] });
+    const features = [{ key, type: 'numeric_limit' }];
+    const result = await listPublishedSubscriptionPlans(env, 'verified-token', product, features);
+    expect(result.plans[0].presentation).toHaveProperty('addOnFeatureKeys', [key]);
+    Object.assign(event.configuration.subscription_presentation, { addOnFeatureKeys: ['lms_api_integration'] });
+    await expect(listPublishedSubscriptionPlans(env, 'verified-token', product, features)).rejects.toThrow('differs from the base grant');
+  });
+  it('discloses a published sales floor without letting it become an executable price', async () => {
+    const salesStartingPrice = { currency: 'TST', minorUnit: 2, amountMinor: 1200, intervalUnit: 'year' };
+    Object.assign(event.configuration.subscription_presentation, { salesStartingPrice });
+    await expect(listPublishedSubscriptionPlans(env, 'verified-token', product, definitions)).rejects.toThrow('display-only');
+    staged.draft.purchaseMode = 'contact_sales';
+    staged.draft.prices = [];
+    const result = await listPublishedSubscriptionPlans(env, 'verified-token', product, definitions);
+    expect(result.plans[0]).toMatchObject({
+      purchaseMode: 'contact_sales', prices: [], presentation: { priceLabel: 'starting_at', salesStartingPrice },
+    });
+    salesStartingPrice.minorUnit = 3;
+    await expect(listPublishedSubscriptionPlans(env, 'verified-token', product, definitions)).rejects.toThrow('registered currency');
+  });
+  it('derives the assessment window from published included-start actions and refuses inconsistent windows', async () => {
+    const key = 'assessment_attempts';
+    staged.draft.features[0].key = key;
+    event.configuration.subscription_publication.requiredFeatureKeys = [key];
+    const base = { actionKey: 'assessment.start', featureKey: key, mode: 'write',
+      quota: { period: 'billing_period', countingEvent: 'assessment_start' } };
+    const category = { ...base, assessmentCategory: 'synthetic_assessment', quota: { ...base.quota } };
+    Object.assign(event.configuration, { subscription_actions: { schemaVersion: 1, bindings: [base, category] } });
+    const features = [{ key, type: 'numeric_limit' }];
+    const result = await listPublishedSubscriptionPlans(env, 'verified-token', product, features);
+    expect(result.plans[0].presentation).toHaveProperty('assessmentQuotaPeriod', 'billing_period');
+    expect(result.plans[0]).not.toHaveProperty('subscription_actions');
+    const legacy = await listPublishedSubscriptionPlans(env, 'verified-token', product, features, undefined, undefined, undefined, false);
+    expect(legacy.plans[0].presentation).not.toHaveProperty('assessmentQuotaPeriod');
+    category.quota.period = 'subscription';
+    await expect(listPublishedSubscriptionPlans(env, 'verified-token', product, features)).rejects.toThrow('assessment allocation window');
+  });
   it.each(['inactive', 'foreign_product', 'revision', 'registry', 'coverage', 'presentation', 'tax_display', 'price_label'])('rejects published %s drift', async defect => {
     if (defect === 'presentation') delete (event.configuration as Partial<ReturnType<typeof canonical>['configuration']>).subscription_presentation;
     if (defect === 'tax_display') event.configuration.subscription_presentation.taxInclusive = true;

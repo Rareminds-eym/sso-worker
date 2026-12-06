@@ -3,9 +3,10 @@ import { db, type DbClient } from '../db';
 import { authorizeSubscriptionAdministrator, createPlanAuthoringRegistry } from './authoring';
 import { validatePlanAuthoringSnapshot } from './authoring-context';
 import { validateCreditAuthoringContext } from './credit-authoring-context';
-import { readSubscriptionActor, readSubscriptionExecution, SubscriptionExecutionDenied } from './credit-execution';
-import { validatePlanPublicationCompleteness } from './publication-readiness';
+import { readSubscriptionActionBindings, readSubscriptionActor, readSubscriptionExecution, SubscriptionExecutionDenied } from './credit-execution';
+import { publicationPresentationKeys, readAddOnFeatureKeys, readCourseLtePreview, readFeatureDisclosures, readSalesStartingPrice, validatePlanPublicationCompleteness } from './publication-readiness';
 import { readPlanRevisionBundles } from './revision-bundle';
+import type { PlanRevisionBundle } from './revision-bundle';
 import { loadCatalogAudiences, resolveCatalogAudience } from './catalog-audience';
 import { loadCatalogOwnerInputs } from './catalog-owner-inputs';
 import { MAX_PROMO_ADJUSTMENT_MINOR } from './commerce';
@@ -87,16 +88,40 @@ export async function listSubscriptionExecutions(env: Env, token: unknown, produ
  * so all surfaces render the same badge, "From" label and tax display; none is inferred from plan names.
  */
 export function publishedPresentation(configuration: Record<string, unknown>, tax: TaxPolicy) {
-  const value = record(configuration.subscription_presentation, 'publication.presentation', ['schemaVersion', 'priceLabel', 'taxInclusive', 'badge', 'copy']);
+  const value = record(configuration.subscription_presentation, 'publication.presentation', publicationPresentationKeys);
   if (value.schemaVersion !== 1) invalid('publication.presentation.schemaVersion', 'unsupported schema version');
   const taxInclusive = value.taxInclusive;
   if (typeof taxInclusive !== 'boolean' || taxInclusive !== (tax.priceDisplay === 'inclusive')) invalid('publication.presentation.taxInclusive', 'published tax display differs from the tax policy');
+  const salesStartingPrice = readSalesStartingPrice(value);
+  const courseLtePreview = readCourseLtePreview(value);
+  const addOnFeatureKeys = readAddOnFeatureKeys(value);
+  const featureDisclosures = readFeatureDisclosures(value);
   return {
     priceLabel: choice(value.priceLabel, 'publication.presentation.priceLabel', ['exact', 'starting_at'] as const), taxInclusive,
     badge: value.badge === null ? null : text(value.badge, 'publication.presentation.badge'),
     // Optional owner card copy (e.g. Hybrid); absent copy is published as null, never invented.
-    copy: value.copy === undefined ? null : validatePresentationCopy(value.copy, 'publication.presentation.copy')
+    copy: value.copy === undefined ? null : validatePresentationCopy(value.copy, 'publication.presentation.copy'),
+    ...(salesStartingPrice ? { salesStartingPrice } : {}),
+    ...(courseLtePreview ? { courseLtePreview } : {}),
+    ...(addOnFeatureKeys ? { addOnFeatureKeys } : {}),
+    ...(featureDisclosures ? { featureDisclosures } : {}),
   };
+}
+
+function assessmentQuotaPeriod(configuration: Record<string, unknown>, draft: PlanRevisionBundle['draft']) {
+  const grant = draft.features.find(feature => feature.key === 'assessment_attempts');
+  if (grant?.type !== 'numeric_limit' || !grant.enabled || grant.limit.kind !== 'finite' || grant.limit.value === 0
+    || configuration.subscription_actions === undefined) return undefined;
+  const starts = readSubscriptionActionBindings(configuration.subscription_actions).filter(binding =>
+    binding.actionKey === 'assessment.start' && binding.mode === 'write');
+  const base = starts.find(binding => binding.assessmentCategory === undefined);
+  const period = base?.quota?.period;
+  if ((period !== 'billing_period' && period !== 'subscription') || starts.some(binding =>
+    binding.featureKey !== grant.key || binding.paymentRequired === true || binding.quota?.period !== period
+    || binding.quota.countingEvent !== 'assessment_start')) {
+    invalid('publication.assessmentQuotaPeriod', 'included starts must share one configured assessment allocation window');
+  }
+  return period;
 }
 
 /**
@@ -105,7 +130,7 @@ export function publishedPresentation(configuration: Record<string, unknown>, ta
  */
 async function readPublishedPage(database: DbClient, product: string, features: unknown, after: string | null,
   include: (audiences: readonly string[]) => boolean,
-  promo?: { planId: string; audience: string; priceAdjustmentMinor: number }) {
+  promo?: { planId: string; audience: string; priceAdjustmentMinor: number }, extendedPresentation = true) {
   const tax = loadTaxPolicy();
   const rows = await database.query<Record<string, unknown>>(
     'subscription_plan_publications?select=plan_id,revision_id,plans!inner(id,product_id,is_active)'
@@ -169,13 +194,23 @@ async function readPublishedPage(database: DbClient, product: string, features: 
         return adjustedAmountMinor < 1 ? price : { ...price, amountMinor: adjustedAmountMinor };
       });
     }
-    plans.push({ ...terms, prices, revisionId, presentation: publishedPresentation(snapshot.configuration, tax) });
+    const { salesStartingPrice, courseLtePreview, addOnFeatureKeys, featureDisclosures, ...basePresentation } =
+      publishedPresentation(snapshot.configuration, tax);
+    const quotaPeriod = extendedPresentation ? assessmentQuotaPeriod(snapshot.configuration, bundle.draft) : undefined;
+    const presentation = extendedPresentation ? { ...basePresentation,
+      ...(salesStartingPrice ? { salesStartingPrice } : {}),
+      ...(courseLtePreview ? { courseLtePreview } : {}),
+      ...(addOnFeatureKeys ? { addOnFeatureKeys } : {}),
+      ...(featureDisclosures ? { featureDisclosures } : {}),
+      ...(quotaPeriod ? { assessmentQuotaPeriod: quotaPeriod } : {}),
+    } : basePresentation;
+    plans.push({ ...terms, prices, revisionId, presentation });
   }
   return { tax: { kind: tax.kind, rateBasisPoints: tax.rateBasisPoints, priceDisplay: tax.priceDisplay }, plans, nextCursor: rows.length ? last : null };
 }
 
 export async function listPublishedSubscriptionPlans(env: Env, token: unknown, productId: unknown, features: unknown, cursor?: unknown,
-  promoPlanId?: unknown, priceAdjustmentMinor?: unknown) {
+  promoPlanId?: unknown, priceAdjustmentMinor?: unknown, extendedPresentation = true) {
   const owner = await readSubscriptionActor(env, token), product = uuid(productId, 'product'), after = cursorValue(cursor);
   const inputs = loadCatalogOwnerInputs();
   // Each buyer browses only its own audience (owner decision); no organization type means no plans.
@@ -188,7 +223,8 @@ export async function listPublishedSubscriptionPlans(env: Env, token: unknown, p
   const promo = audience !== null && promoPlanId !== undefined && priceAdjustmentMinor !== undefined
     ? { planId: uuid(promoPlanId, 'commerce.promoPlanId'), audience, priceAdjustmentMinor: integer(priceAdjustmentMinor, 'commerce.priceAdjustmentMinor') }
     : undefined;
-  const page = await readPublishedPage(owner.database, product, features, after, audiences => audience !== null && audiences.includes(audience), promo);
+  const page = await readPublishedPage(owner.database, product, features, after,
+    audiences => audience !== null && audiences.includes(audience), promo, extendedPresentation);
   return {
     // The buyer subject for this audience (owner input): individuals buy for themselves, institutions for the organization.
     schemaVersion: 1 as const, actorId: owner.actorId, productId: product, audience,

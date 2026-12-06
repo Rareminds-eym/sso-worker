@@ -1,7 +1,7 @@
 import ownerInputs from '../../../config/subscriptions/owner-inputs.json';
 import type { BrdCatalogProfile } from './brd-catalog';
 import type { CatalogProfileProposal } from './catalog-rollout';
-import { loadApprovedSubscriptionPolicy } from './catalog-rollout';
+import { isPaidAnnualRecruiterCredit, isUnbilledYearlyInvite, loadApprovedSubscriptionPolicy } from './catalog-rollout';
 import { validateCreditTimePolicies } from './credit-authoring-context';
 import { validateSubscriptionLifecyclePolicy, type LifecyclePolicy } from './lifecycle';
 import { array, choice, integer, invalid, record, text, uuid } from './validation';
@@ -9,6 +9,8 @@ import { array, choice, integer, invalid, record, text, uuid } from './validatio
 /** Owner-approved inputs that the saved source mapping deliberately left unresolved. */
 export interface CatalogOwnerInputs {
   readonly quoteValidityMs: number;
+  readonly contactUnlockTariff: Readonly<{ amount: number; spendingOrder: 'expires_first' | 'oldest_first' }>;
+  readonly jobBoostTariff: CatalogOwnerInputs['contactUnlockTariff'];
   readonly trialLearnerCapacities: ReadonlyMap<string, number>;
   readonly freeLifecycle: Omit<LifecyclePolicy, 'productId' | 'graceDurationMs' | 'graceAccess' | 'expiredAccess' | 'readOnlyDurationMs'>;
   readonly paidLifecycle: Readonly<Record<string, unknown>>;
@@ -51,10 +53,19 @@ export function validateFreeEntryTerms(value: unknown, path: string): FreeEntryT
 
 export function validateCatalogOwnerInputs(value: unknown): CatalogOwnerInputs {
   const input = record(value, 'ownerInputs', ['schemaVersion', 'source', 'quoteValidityMs', 'monthlyTimePolicy', 'audiences', 'managedLearnerRoles',
-    'managerOperations', 'memberOperations', 'unboundOperations', 'freeEntry', 'freeLifecycle', 'paidLifecycle', 'upgradePaths', 'trialLearnerCapacities', 'selfServeStartingAt', 'presentationBadges', 'legacyReplacements']);
+    'managerOperations', 'memberOperations', 'unboundOperations', 'freeEntry', 'freeLifecycle', 'paidLifecycle', 'upgradePaths', 'trialLearnerCapacities', 'selfServeStartingAt', 'presentationBadges', 'legacyReplacements', 'contactUnlockTariff', 'jobBoostTariff']);
   if (input.schemaVersion !== 1) invalid('ownerInputs', 'unsupported schema version');
   text(input.source, 'ownerInputs.source');
   const quoteValidityMs = integer(input.quoteValidityMs, 'ownerInputs.quoteValidityMs', 1);
+  const readTariff = (key: 'contactUnlockTariff' | 'jobBoostTariff') => {
+    const path = `ownerInputs.${key}`;
+    const tariff = record(input[key], path, ['amount', 'spendingOrder']);
+    const amount = integer(tariff.amount, `${path}.amount`, 1);
+    if (amount > 2147483647) invalid(`${path}.amount`, 'outside ledger integer range');
+    return Object.freeze({ amount,
+      spendingOrder: choice(tariff.spendingOrder, `${path}.spendingOrder`, ['expires_first', 'oldest_first'] as const) });
+  };
+  const contactUnlockTariff = readTariff('contactUnlockTariff'), jobBoostTariff = readTariff('jobBoostTariff');
   const paidLifecycle = record(input.paidLifecycle, 'ownerInputs.paidLifecycle', ['id', 'version', 'cancellationAccess',
     'immediateDowngradeAllowed', 'paymentFailureRestrictedMs', 'paymentFailureAfterAccess', 'paymentRetryOffsetsMs',
     'suspensionApprovalRequired', 'reactivationApprovalRequired']);
@@ -125,7 +136,7 @@ export function validateCatalogOwnerInputs(value: unknown): CatalogOwnerInputs {
   const legacyReplacements = new Map(Object.entries(replacementRecord).map(([code, reference]) => [code, text(reference, `ownerInputs.legacyReplacements.${code}`)] as const));
   if (!legacyReplacements.size) invalid('ownerInputs.legacyReplacements', 'explicit legacy replacement mapping required');
   return Object.freeze({
-    quoteValidityMs, trialLearnerCapacities, freeLifecycle: Object.freeze({ id: freeLifecycleId, version: freeLifecycleVersion,
+    quoteValidityMs, contactUnlockTariff, jobBoostTariff, trialLearnerCapacities, freeLifecycle: Object.freeze({ id: freeLifecycleId, version: freeLifecycleVersion,
       billing: 'not_applicable' as const, cancellationAccess, immediateDowngradeAllowed: false,
       paymentFailureRestrictedMs: null, paymentFailureAfterAccess: null, paymentRetryOffsetsMs: Object.freeze([]),
       suspensionApprovalRequired: freeLifecycle.suspensionApprovalRequired, reactivationApprovalRequired: freeLifecycle.reactivationApprovalRequired }),
@@ -189,6 +200,38 @@ export function resolveCatalogOwnerContract(source: BrdCatalogProfile, saved: Sa
   const recipientRoles = Object.fromEntries(rules.filter(rule => rule.recipient === 'managed_learner')
     .map(rule => [text(rule.poolKey, 'ownerInputs.poolKey'), [...inputs.managedLearnerRoles]]));
   const proposed = saved.proposedOwnerConfiguration;
+  const contactAction = 'recruiter.contact.unlock';
+  const contactPool = rules.find(rule => rule.featureKey === 'contact_unlocks' && rule.recipient === 'organization');
+  const consumptionTariffs = [];
+  let actions = proposed.subscription_actions;
+  if (contactPool && source.cells.some(cell => cell.label === 'Contact unlocks')) {
+    const quantity = record(contactPool.quantity, 'ownerInputs.contactUnlock.quantity', ['kind', 'value']);
+    const available = quantity.kind === 'finite' && integer(quantity.value, 'ownerInputs.contactUnlock.quantity.value') > 0;
+    const configured = record(actions, 'ownerInputs.actions', ['schemaVersion', 'bindings']);
+    const bindings = array(configured.bindings, 'ownerInputs.actions.bindings').map(binding => record(binding, 'ownerInputs.action',
+      ['actionKey', 'featureKey', 'mode', 'quota', 'assessmentCategory', 'paymentRequired', 'acceptedValues']));
+    const matching = bindings.filter(binding => binding.actionKey === contactAction);
+    if (matching.length !== 1 || matching[0].mode !== 'write' || matching[0].featureKey !== contactPool.featureKey) {
+      invalid('ownerInputs.contactUnlock', 'expected one exact contact unlock binding');
+    }
+    // Metered actions consume their credit pool, not the numeric quota owner.
+    const { quota: _numericQuota, ...metered } = matching[0];
+    actions = { ...configured, bindings: bindings.flatMap(binding => binding.actionKey !== contactAction ? [binding] : available ? [metered] : []) };
+    if (available) consumptionTariffs.push({ actionKey: contactAction, featureKey: contactPool.featureKey,
+      poolKey: text(contactPool.poolKey, 'ownerInputs.contactUnlock.poolKey'), ...inputs.contactUnlockTariff });
+  }
+  const boostPool = rules.find(rule => rule.featureKey === 'job_boost_credits' && rule.recipient === 'organization');
+  if (boostPool && source.cells.some(cell => cell.label === 'Job boost credits')) {
+    const quantity = record(boostPool.quantity, 'ownerInputs.jobBoost.quantity', ['kind', 'value']);
+    if (quantity.kind === 'finite' && integer(quantity.value, 'ownerInputs.jobBoost.quantity.value') > 0) {
+      const configured = record(actions, 'ownerInputs.actions', ['schemaVersion', 'bindings']);
+      const bindings = array(configured.bindings, 'ownerInputs.actions.bindings');
+      const action = { actionKey: 'recruiter.job.boost', featureKey: 'job_boost_credits', mode: 'write' };
+      actions = { ...configured, bindings: [...bindings, action] };
+      consumptionTariffs.push({ actionKey: action.actionKey, featureKey: action.featureKey,
+        poolKey: text(boostPool.poolKey, 'ownerInputs.jobBoost.poolKey'), ...inputs.jobBoostTariff });
+    }
+  }
   const creditAuthoring = record(proposed.subscription_credit_authoring, 'ownerInputs.creditAuthoring', ['schemaVersion', 'pools', 'timePolicies']);
   const commerce = record(proposed.subscription_commerce, 'ownerInputs.commerce', ['schemaVersion', 'quoteValidityMs', 'refundWindowMs', 'retake']);
   const free = source.price.amountMinor === 0 && source.price.intervalUnit === null;
@@ -209,6 +252,33 @@ export function resolveCatalogOwnerContract(source: BrdCatalogProfile, saved: Sa
   const retention = loadApprovedSubscriptionPolicy().retention;
   const plan = record(draft.plan, 'ownerInputs.plan', ['id', 'code', 'productId']);
   const selfService = draft.purchaseMode === 'self_service' || selfServe !== undefined;
+  const salesStartingPrice = draft.purchaseMode === 'contact_sales' && !selfService && source.price.kind === 'starting_at'
+    ? { currency: currency.code, minorUnit: currency.minorUnit, amountMinor: source.price.amountMinor, intervalUnit: source.price.intervalUnit }
+    : undefined;
+  const courseLte = source.cells.find(cell => cell.label === 'Course/LTE access');
+  const courseLtePreview = courseLte?.text === 'Preview only' ? 'preview_only'
+    : courseLte?.text === 'Sample listing view' ? 'sample_listing' : undefined;
+  const addOnFeatureKeys = source.cells.flatMap(cell => {
+    const addOnOnly = cell.text === 'No; add-on only';
+    if (addOnOnly && cell.label === 'Recruiter access') return ['institution_recruiter_access'];
+    if (addOnOnly && cell.label === 'API/LMS integration') return ['lms_api_integration'];
+    if (cell.label === 'Course/LTE access' && cell.text.endsWith('; additional by add-on')) return ['course_lte_assignments'];
+    return [];
+  });
+  // Preserve the approved buyer wording for terms that cannot be reconstructed from a numeric grant.
+  const featureDisclosures = source.cells.flatMap((cell, index) => {
+    const featureKeys = saved.cells[index]?.featureKeys ?? [];
+    if (cell.label === 'Assessments' && /\/year\b/.test(cell.text) && source.price.amountMinor !== 0) {
+      // Retakes are governed separately; the BRD quantities are not included under the current policy.
+      return [{ featureKey: 'assessment_attempts', description: cell.text.split(' + ')[0] }];
+    }
+    if (featureKeys.length === 1 && (/\bor custom$/i.test(cell.text)
+      || cell.text.includes('governance') && draft.purchaseMode === 'contact_sales'
+      || cell.label === 'Course/LTE access' && cell.text.endsWith('; additional by add-on'))) {
+      return [{ featureKey: featureKeys[0], description: cell.text }];
+    }
+    return [];
+  });
   const lifecycle = entryTerms || selfService ? validateSubscriptionLifecyclePolicy({ ...(entryTerms ? inputs.freeLifecycle : inputs.paidLifecycle), productId: plan.productId,
     graceDurationMs: retention.graceDays * 24 * 60 * 60 * 1000, graceAccess: 'read_only', expiredAccess: 'read_only',
     readOnlyDurationMs: retention.readOnlyDays * 24 * 60 * 60 * 1000 }) : undefined;
@@ -222,10 +292,15 @@ export function resolveCatalogOwnerContract(source: BrdCatalogProfile, saved: Sa
         subjectKind: owners[index].subjectKind, roles: [...owners[index].managerRoles]
       }))
     },
-    subscription_execution: { schemaVersion: 1, operationRoles, recipientRoles, consumptionTariffs: [] },
+    subscription_execution: { schemaVersion: 1, operationRoles, recipientRoles, consumptionTariffs },
+    ...(actions === undefined ? {} : { subscription_actions: actions }),
     subscription_presentation: {
       schemaVersion: 1, priceLabel: source.price.kind === 'starting_at' ? 'starting_at' : 'exact', taxInclusive: false,
-      badge: inputs.presentationBadges.get(source.reference) ?? null
+      badge: inputs.presentationBadges.get(source.reference) ?? null,
+      ...(salesStartingPrice ? { salesStartingPrice } : {}),
+      ...(courseLtePreview ? { courseLtePreview } : {}),
+      ...(addOnFeatureKeys.length ? { addOnFeatureKeys } : {}),
+      ...(featureDisclosures.length ? { featureDisclosures } : {}),
     },
     ...(entryTerms ? { subscription_entry: { schemaVersion: 1, ...entryTerms } } : {}),
     ...(lifecycle ? { subscription_lifecycle: lifecycle } : {}),
@@ -237,6 +312,14 @@ export function resolveCatalogOwnerContract(source: BrdCatalogProfile, saved: Sa
   // Monthly rules are prepared without a calendar; bind the one owner-approved monthly time policy.
   const boundRules = rules.map(rule => {
     const cadence = record(rule.cadence, 'ownerInputs.rule.cadence', rule.cadence && typeof rule.cadence === 'object' ? Object.keys(rule.cadence) : []);
+    if (typeof rule.featureKey === 'string' && source.cells.some((cell, index) =>
+      isUnbilledYearlyInvite(source, cell) && saved.cells[index]?.featureKeys.includes(String(rule.featureKey)))) {
+      return { ...rule, cadence: { kind: 'yearly', timePolicyId: inputs.monthlyTimePolicy.id }, expiry: { kind: 'allocation_period_end' } };
+    }
+    if (typeof rule.featureKey === 'string' && source.cells.some((cell, index) =>
+      isPaidAnnualRecruiterCredit(source, cell) && saved.cells[index]?.featureKeys.includes(String(rule.featureKey)))) {
+      return { ...rule, expiry: { kind: 'allocation_period_end' } };
+    }
     if (cadence.kind !== 'monthly') return rule;
     if (cadence.timePolicyId !== null && cadence.timePolicyId !== inputs.monthlyTimePolicy.id) invalid('ownerInputs.rule.cadence.timePolicyId', 'monthly rule names another time policy');
     return { ...rule, cadence: { ...cadence, timePolicyId: inputs.monthlyTimePolicy.id } };

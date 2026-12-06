@@ -1077,8 +1077,9 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     }
   }
 
-  async listPublishedSubscriptionPlans(accessToken: string, productId: string, features: unknown, cursor: string | null, promoPlanId?: string, priceAdjustmentMinor?: number) {
-    try { return await listPublishedSubscriptionPlans(this.env, accessToken, productId, features, cursor, promoPlanId, priceAdjustmentMinor); }
+  async listPublishedSubscriptionPlans(accessToken: string, productId: string, features: unknown, cursor: string | null,
+    promoPlanId?: string, priceAdjustmentMinor?: number, extendedPresentation?: boolean) {
+    try { return await listPublishedSubscriptionPlans(this.env, accessToken, productId, features, cursor, promoPlanId, priceAdjustmentMinor, extendedPresentation === true); }
     catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
   }
 
