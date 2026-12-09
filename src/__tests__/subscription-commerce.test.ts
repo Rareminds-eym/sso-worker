@@ -261,8 +261,8 @@ function fixture() {
     if (path.startsWith('subscription_plan_publication_events?')) return [{ plan_id: id(3), revision_id: id(4), canonical_plan: { id: id(3), code: 'synthetic', productId: id(5), audiences: ['learner'], configuration: { subscription_lifecycle: paidLifecycle, subscription_commerce: policy, subscription_commerce_usage: { schemaVersion: 1, basis: 'time_proportional_service' } } } }];
     if (path.startsWith('subscription_plan_drafts?')) return [{ snapshot: { schemaVersion: 2, id: id(4), plan: { id: id(3), code: 'synthetic', productId: id(5) }, revisionNumber: 1, name: 'Synthetic', audiences: ['learner'], purchaseMode: 'self_service', prices: [price], features: [] } }];
     if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_commerce_quotes')) {
-      const bySubscription = /subscriptionId=eq\.([^&]+)/.exec(path);
-      if (bySubscription) return [...quotes.entries()].filter(([, v]) => v.quote.subscriptionId === bySubscription[1]).map(([q, v]) => ({ command: { ...structuredClone(v), id: q } }));
+      const bySubject = /subject(?:->>|-%3E%3E|->%3E%3E)id=eq\.([^&]+)/i.exec(decodeURIComponent(path));
+      if (bySubject) return [...quotes.entries()].filter(([, v]) => v.quote.subject.id === bySubject[1]).map(([q, v]) => ({ command: { ...structuredClone(v), id: q } }));
       const q = /command-(?:>|%3E)(?:>|%3E)id=eq\.([^&]+)/i.exec(path)![1]; const found = quotes.get(q); return found ? [{ command: { ...structuredClone(found), id: q } }] : [];
     }
     if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_commerce_settlements')) {

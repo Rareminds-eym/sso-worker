@@ -255,12 +255,14 @@ async function settleVerifiedCommercePayment(
  * has not settled. This prevents the stranded second capture at the source;
  * already-stranded captures are handled by the operator recovery paths below. */
 async function assertNoOpenCheckout(database: Database, quote: CommerceQuote, productId: string, now: number) {
+  // Keyed by buyer subject + product, not subscriptionId: every purchase attempt
+  // carries a fresh subscription id, so siblings never match on that field (QA-proven).
   const siblings = await evidenceRows(database, 'subscription_commerce_quotes',
-    `command->quote->>subscriptionId=eq.${quote.subscriptionId}&command->quote->>productId=eq.${productId}&limit=20`);
+    `command->quote->>productId=eq.${productId}&command->quote->subject->>id=eq.${quote.subject.id}&command->quote->subject->>kind=eq.${quote.subject.kind}&limit=20`);
   for (const sibling of siblings) {
     if (sibling.id === quote.id || !sibling.provider_order_id) continue;
     const other = sibling.quote as CommerceQuote | undefined;
-    if (!other || typeof other !== 'object' || other.subscriptionId !== quote.subscriptionId || other.productId !== productId
+    if (!other || typeof other !== 'object' || other.productId !== productId
       || !same(other.subject, quote.subject) || integer(other.validUntil, 'commerce.sibling.validUntil') <= now) continue;
     const settled = await evidenceRows(database, 'subscription_commerce_settlements', `command->>quote_id=eq.${sibling.id}&limit=1`);
     if (settled.length) continue;
