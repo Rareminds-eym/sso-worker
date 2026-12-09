@@ -3,7 +3,7 @@ import {
   calculateCommerceRefund, CommerceRejection, createCommerceQuote, includedLearnerCapacity, inspectCommerceCheckout, MAX_PROMO_ADJUSTMENT_MINOR, parseCommerceRequest, proratedUpgradeCreditMinor,
   reconcileCommercePayment,
   validateCommercePolicy, verifyCommerceOrder, verifyCommercePayment,
-  type CommerceActor, type CommerceCapture, type CommerceOrder,
+  type CommerceActor, type CommerceCapture, type CommerceOrder, type CommercePayment,
   type CommerceProvider, type CommerceQuote, type CommerceRejectionReason, type CommerceSettlement, type CommerceSubject
 } from './commerce';
 export { CommerceRejection };
@@ -83,17 +83,21 @@ function scopedQuote(value: unknown, actor: CommerceActor, subscriptionId: strin
   uuid(q.id, 'quote.id'); integer(q.amountMinor, 'quote.amountMinor', 1); integer(q.validUntil, 'quote.validUntil');
   return q;
 }
-async function retainedCapture(database: Database, quote: CommerceQuote): Promise<(CommerceCapture & { eventId: string }) | undefined> {
-  const rows = await evidenceRows(database, 'subscription_commerce_captures', `command->>quote_id=eq.${quote.id}&limit=2`);
-  if (rows.length > 1) fail('Retained capture evidence unavailable');
-  if (!rows.length) return undefined;
-  const row = rows[0];
-  if (row.quote_id !== quote.id) fail('Retained capture quote differs');
-  return {
-    eventId: text(row.event_id, 'capture.eventId'), quoteId: quote.id, paymentId: text(row.provider_payment_id, 'capture.paymentId'), orderId: text(row.provider_order_id, 'capture.orderId'),
-    capturedAt: integer(Number(row.captured_at_ms), 'capture.at', 1), paymentCreatedAt: integer(Number(row.payment_created_at_ms), 'capture.createdAt', 1),
-    amountMinor: integer(Number(row.amount_minor), 'capture.amountMinor', 1), currency: text(row.currency, 'capture.currency')
-  };
+async function retainedCaptures(database: Database, quote: CommerceQuote): Promise<(CommerceCapture & { eventId: string })[]> {
+  const rows = await evidenceRows(database, 'subscription_commerce_captures', `command->>quote_id=eq.${quote.id}&limit=10`);
+  return rows.map(row => {
+    if (row.quote_id !== quote.id) fail('Retained capture quote differs');
+    return {
+      eventId: text(row.event_id, 'capture.eventId'), quoteId: quote.id, paymentId: text(row.provider_payment_id, 'capture.paymentId'), orderId: text(row.provider_order_id, 'capture.orderId'),
+      capturedAt: integer(Number(row.captured_at_ms), 'capture.at', 1), paymentCreatedAt: integer(Number(row.payment_created_at_ms), 'capture.createdAt', 1),
+      amountMinor: integer(Number(row.amount_minor), 'capture.amountMinor', 1), currency: text(row.currency, 'capture.currency')
+    };
+  });
+}
+/** Exactly the signed capture for the payment being settled; a second capture on the
+ * same quote (double payment) must never block or impersonate the first. */
+function retainedCaptureForPayment(captures: (CommerceCapture & { eventId: string })[], paymentId: string) {
+  return captures.find(capture => capture.paymentId === paymentId);
 }
 export async function readSettledRetake(database: Database, settlementId: string, subscriptionId: string, productId: string, subject: CommerceSubject, referenceId: string): Promise<CommerceSettlement> {
   const rows = await evidenceRows(database, 'subscription_commerce_settlements', `command->>id=eq.${uuid(settlementId, 'settlementId')}&limit=2`);
@@ -196,6 +200,72 @@ async function recoverUnrecordedOrder(database: Database, provider: CommerceProv
     'commerce.voided', ['kind', 'operationId', 'quoteId', 'voidedAt']);
   if (voided.kind !== 'not_issued' || voided.operationId !== operationId || voided.quoteId !== quote.id) fail('Void acknowledgement differs');
   return { kind: 'checkout', status: 'not_issued', operationId, quoteId: quote.id };
+}
+
+/** Shared settlement tail for the user settle path and operator capture recovery:
+ * upgrade/renew prepare the atomic lifecycle decision, everything else settles
+ * the verified payment directly. Evidence identity is caller-built. */
+async function settleVerifiedCommercePayment(
+  database: Database, identity: Record<string, unknown>, actor: CommerceActor, productId: string,
+  quote: CommerceQuote, order: CommerceOrder, payment: CommercePayment, settlement: CommerceSettlement,
+  capture: (CommerceCapture & { eventId: string }) | undefined,
+  transition: Awaited<ReturnType<typeof paidTransition>> | undefined,
+  stored: Awaited<ReturnType<typeof readSubscriptionLifecycle>> | null,
+) {
+  const operationId = text(identity.operationId, 'commerce.identity.operationId');
+  if (transition && stored && (quote.purpose === 'upgrade' || quote.purpose === 'renew')) {
+    const lifecycleQuote: LifecycleQuote = {
+      id: quote.id, planId: quote.planId, revisionId: quote.revisionId, productId, subscriptionId: quote.subscriptionId,
+      subject: quote.subject, stateVersion: quote.stateVersion, operation: quote.purpose, amountMinor: quote.amountMinor, currency: quote.currency,
+      periodStartsAt: quote.periodStartsAt, periodEndsAt: quote.periodEndsAt, validUntil: quote.validUntil
+    };
+    const lifecycleSettlement: LifecycleSettlement = {
+      id: settlement.id, quoteId: quote.id, subscriptionId: quote.subscriptionId, subject: quote.subject,
+      stateVersion: quote.stateVersion, revisionId: quote.revisionId, amountMinor: quote.amountMinor, currency: quote.currency, operation: quote.purpose,
+      kind: 'verified_payment', recordedAt: settlement.settledAt, validUntil: null
+    };
+    const captures = new Map<string, LifecycleCapture>();
+    if (capture) captures.set(settlement.id, {
+      eventId: capture.eventId, actorId: actor.actorId, quoteId: quote.id, settlementId: settlement.id, productId,
+      subscriptionId: quote.subscriptionId, subject: quote.subject, stateVersion: quote.stateVersion, revisionId: quote.revisionId, amountMinor: quote.amountMinor,
+      currency: quote.currency, providerPaymentId: capture.paymentId, providerOrderId: capture.orderId, capturedAt: capture.capturedAt,
+      paymentCreatedAt: capture.paymentCreatedAt, quoteCreatedAt: quote.createdAt
+    });
+    const prepared = prepareLifecycleCommit(operationId, stored.state, {
+      operation: quote.purpose, subscriptionId: quote.subscriptionId, subject: quote.subject,
+      expectedVersion: quote.stateVersion, expectedRevisionId: quote.expectedRevisionId, reason: quote.purpose === 'renew' ? 'Paid subscription renewal' : 'Paid subscription upgrade', quoteId: quote.id, settlementId: settlement.id
+    }, stored.policy,
+      {
+        now: Date.now(), actorId: actor.actorId, subject: actor.subject, allowedOperations: new Set([quote.purpose]), quotes: new Map([[quote.id, lifecycleQuote]]), settlements: new Map([[settlement.id, lifecycleSettlement]]),
+        captures, approvals: new Map(), publishedRevisions: new Map([
+          [stored.state.revisionId, { planId: stored.state.planId, revisionId: stored.state.revisionId, productId }],
+          [quote.revisionId, { planId: quote.planId, revisionId: quote.revisionId, productId }]]),
+        targetPolicies: new Map([[quote.revisionId, transition.policy]]), revisionChanges: transition.changes
+      });
+    return database.rpc('settle_subscription_commerce_payment', {
+      p_identity: identity, p_settlement: settlement, p_order: order, p_payment: payment,
+      p_lifecycle_identity: prepared.identity, p_lifecycle_decision: prepared.decision
+    });
+  }
+  return database.rpc('settle_subscription_commerce_payment', { p_identity: identity, p_settlement: settlement, p_order: order, p_payment: payment });
+}
+
+/** Fence concurrent checkouts per subscription: a second order cannot be issued
+ * while another quote for the same subject+product has a live issued order that
+ * has not settled. This prevents the stranded second capture at the source;
+ * already-stranded captures are handled by the operator recovery paths below. */
+async function assertNoOpenCheckout(database: Database, quote: CommerceQuote, productId: string, now: number) {
+  const siblings = await evidenceRows(database, 'subscription_commerce_quotes',
+    `command->quote->>subscriptionId=eq.${quote.subscriptionId}&command->quote->>productId=eq.${productId}&limit=20`);
+  for (const sibling of siblings) {
+    if (sibling.id === quote.id || !sibling.provider_order_id) continue;
+    const other = sibling.quote as CommerceQuote | undefined;
+    if (!other || typeof other !== 'object' || other.subscriptionId !== quote.subscriptionId || other.productId !== productId
+      || !same(other.subject, quote.subject) || integer(other.validUntil, 'commerce.sibling.validUntil') <= now) continue;
+    const settled = await evidenceRows(database, 'subscription_commerce_settlements', `command->>quote_id=eq.${sibling.id}&limit=1`);
+    if (settled.length) continue;
+    reject('operation_pending', 'Another checkout is already in progress for this subscription');
+  }
 }
 
 /** Internal owner API: actor is supplied by signed/live membership authorization, never HTTP JSON.
@@ -337,11 +407,12 @@ export async function executeSubscriptionCommerce(database: Database, provider: 
     if (quote.stateVersion !== request.expectedVersion || quote.expectedRevisionId !== request.expectedRevisionId) reject('state_changed', 'Commerce quote state differs');
     if (request.kind === 'order' && now >= quote.validUntil) reject('quote_expired', 'Commerce quote expired');
     if (request.kind === 'order' && quote.purpose === 'purchase') await assertInitialPurchaseAvailable(database, actor, productId);
-    const capture = request.kind === 'settle' ? await retainedCapture(database, quote) : undefined;
-    if (request.kind === 'settle' && now >= quote.validUntil && !capture) reject('quote_expired', 'Expired quote requires retained timely signed capture');
+    const captures = request.kind === 'settle' ? await retainedCaptures(database, quote) : [];
+    if (request.kind === 'settle' && now >= quote.validUntil && !captures.length) reject('quote_expired', 'Expired quote requires retained timely signed capture');
     if (!prior.length) await database.rpc('reserve_subscription_commerce_operation', { p_identity: identity, p_evidence: { quoteId } }, 'void');
     if (request.kind === 'order') {
       if (row.provider_order_id !== null) reject('operation_pending', 'Quote already has an order; inspect checkout before another mutation');
+      await assertNoOpenCheckout(database, quote, productId, now);
       const order = verifyCommerceOrder(quote, await provider.createOrder({ amount: quote.amountMinor, currency: quote.currency, receipt: quote.id, notes: { subscription_quote_id: quote.id, subscription_id: quote.subscriptionId } }));
       return database.rpc('complete_subscription_commerce_order', { p_identity: identity, p_order: order });
     }
@@ -352,42 +423,10 @@ export async function executeSubscriptionCommerce(database: Database, provider: 
       ? reconcileCommercePayment(quote, order, await provider.getOrderPayments(orderId))
       : await provider.getPayment(text(request.paymentId, 'commerce.paymentId'));
     if (request.reconcile !== true && payment.id !== request.paymentId) reject('order_unavailable', 'Provider returned a different payment');
+    const capture = retainedCaptureForPayment(captures, payment.id);
+    if (now >= quote.validUntil && !capture) reject('quote_expired', 'Expired quote requires retained timely signed capture');
     const settlement = verifyCommercePayment(quote, order, payment, operationId, now, capture);
-    if (transition && stored && (quote.purpose === 'upgrade' || quote.purpose === 'renew')) {
-      const lifecycleQuote: LifecycleQuote = {
-        id: quote.id, planId: quote.planId, revisionId: quote.revisionId, productId, subscriptionId: quote.subscriptionId,
-        subject: quote.subject, stateVersion: quote.stateVersion, operation: quote.purpose, amountMinor: quote.amountMinor, currency: quote.currency,
-        periodStartsAt: quote.periodStartsAt, periodEndsAt: quote.periodEndsAt, validUntil: quote.validUntil
-      };
-      const lifecycleSettlement: LifecycleSettlement = {
-        id: settlement.id, quoteId: quote.id, subscriptionId: quote.subscriptionId, subject: quote.subject,
-        stateVersion: quote.stateVersion, revisionId: quote.revisionId, amountMinor: quote.amountMinor, currency: quote.currency, operation: quote.purpose,
-        kind: 'verified_payment', recordedAt: settlement.settledAt, validUntil: null
-      };
-      const captures = new Map<string, LifecycleCapture>();
-      if (capture) captures.set(settlement.id, {
-        eventId: capture.eventId, actorId: actor.actorId, quoteId: quote.id, settlementId: settlement.id, productId,
-        subscriptionId: quote.subscriptionId, subject: quote.subject, stateVersion: quote.stateVersion, revisionId: quote.revisionId, amountMinor: quote.amountMinor,
-        currency: quote.currency, providerPaymentId: capture.paymentId, providerOrderId: capture.orderId, capturedAt: capture.capturedAt,
-        paymentCreatedAt: capture.paymentCreatedAt, quoteCreatedAt: quote.createdAt
-      });
-      const prepared = prepareLifecycleCommit(operationId, stored.state, {
-        operation: quote.purpose, subscriptionId: quote.subscriptionId, subject: quote.subject,
-        expectedVersion: quote.stateVersion, expectedRevisionId: quote.expectedRevisionId, reason: quote.purpose === 'renew' ? 'Paid subscription renewal' : 'Paid subscription upgrade', quoteId: quote.id, settlementId: settlement.id
-      }, stored.policy,
-        {
-          now, actorId: actor.actorId, subject: actor.subject, allowedOperations: new Set([quote.purpose]), quotes: new Map([[quote.id, lifecycleQuote]]), settlements: new Map([[settlement.id, lifecycleSettlement]]),
-          captures, approvals: new Map(), publishedRevisions: new Map([
-            [stored.state.revisionId, { planId: stored.state.planId, revisionId: stored.state.revisionId, productId }],
-            [quote.revisionId, { planId: quote.planId, revisionId: quote.revisionId, productId }]]),
-          targetPolicies: new Map([[quote.revisionId, transition.policy]]), revisionChanges: transition.changes
-        });
-      return database.rpc('settle_subscription_commerce_payment', {
-        p_identity: identity, p_settlement: settlement, p_order: order, p_payment: payment,
-        p_lifecycle_identity: prepared.identity, p_lifecycle_decision: prepared.decision
-      });
-    }
-    return database.rpc('settle_subscription_commerce_payment', { p_identity: identity, p_settlement: settlement, p_order: order, p_payment: payment });
+    return settleVerifiedCommercePayment(database, identity, actor, productId, quote, order, payment, settlement, capture, transition, stored);
   }
   const settlementId = uuid(request.settlementId, 'commerce.settlementId');
   const savedRows = await evidenceRows(database, 'subscription_commerce_settlements', `command->>id=eq.${settlementId}&limit=2`);
@@ -420,4 +459,163 @@ export async function executeSubscriptionCommerce(database: Database, provider: 
   const refund = await provider.createRefund(settlement.providerPaymentId, { amount, receipt: operationId, notes: { subscription_refund_operation_id: operationId, subscription_settlement_id: settlementId } });
   if (refund.payment_id !== settlement.providerPaymentId || refund.currency !== settlement.currency || refund.amount !== amount || refund.notes.subscription_refund_operation_id !== operationId) fail('Provider refund identity differs');
   return database.rpc('confirm_subscription_commerce_refund', { p_identity: identity, p_settlement_id: settlementId, p_refund: refund });
+}
+
+/** Operator capture recovery (WS2-2). Authorization (super_admin) is resolved by the
+ * signed entrypoint layer; these functions only ever act on provider-verified
+ * captured payments bound to an issued quote, and every action is recorded. */
+function parseRecoveryInput(input: unknown) {
+  const r = record(input, 'commerce.recovery', ['paymentId', 'reason']);
+  const paymentId = text(r.paymentId, 'commerce.recovery.paymentId');
+  if (!/^pay_[A-Za-z0-9]+$/.test(paymentId)) fail('Recovery payment identity is invalid');
+  const reason = text(r.reason, 'commerce.recovery.reason').trim();
+  if (!reason || reason.length > 500) fail('Recovery reason is required');
+  return { paymentId, reason };
+}
+
+async function deterministicRecoveryOperationId(domain: string, paymentId: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`commerce-recovery:${domain}:${paymentId}`));
+  const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+async function resolveRecoveryPayment(database: Database, provider: CommerceProvider, productId: string, paymentId: string) {
+  const payment = await provider.getPayment(paymentId);
+  if (payment.id !== paymentId || payment.status !== 'captured' || payment.captured !== true
+    || !Number.isInteger(payment.amount) || payment.amount < 1
+    || typeof payment.currency !== 'string' || !/^[A-Z]{3}$/.test(payment.currency)
+    || !Number.isInteger(payment.created_at) || payment.created_at < 1
+    || (payment.amount_refunded !== undefined && (!Number.isInteger(payment.amount_refunded) || payment.amount_refunded < 0 || payment.amount_refunded > payment.amount))) {
+    reject('state_changed', 'Provider payment is not a captured payment eligible for recovery');
+  }
+  const order = await provider.getOrder(payment.order_id);
+  const receiptQuoteId = typeof order.receipt === 'string' ? order.receipt : '';
+  const notes = (order.notes ?? {}) as Record<string, unknown>;
+  let quoteId: string;
+  try { quoteId = uuid(receiptQuoteId, 'commerce.recovery.quoteId'); }
+  catch { return reject('state_changed', 'Provider order is not a subscription checkout'); }
+  if (notes.subscription_quote_id !== quoteId) reject('state_changed', 'Provider order is not a subscription checkout');
+  const quoteRows = await evidenceRows(database, 'subscription_commerce_quotes', `command->>id=eq.${quoteId}&limit=2`);
+  if (quoteRows.length !== 1) reject('state_changed', 'No issued quote matches this payment');
+  const row = quoteRows[0];
+  const rawQuote = row.quote as Record<string, unknown> | undefined;
+  if (!rawQuote || typeof rawQuote !== 'object' || Array.isArray(rawQuote)) reject('state_changed', 'No issued quote matches this payment');
+  const rawSubject = rawQuote!.subject as Record<string, unknown> | undefined;
+  if (!rawSubject || typeof rawSubject !== 'object') reject('state_changed', 'Issued quote differs from its retained owner scope');
+  const quoteActor: CommerceActor = {
+    actorId: uuid(rawQuote!.actorId, 'commerce.recovery.quoteActor'),
+    subject: { kind: choice(rawSubject!.kind, 'commerce.recovery.subject.kind', ['user', 'organization']), id: uuid(rawSubject!.id, 'commerce.recovery.subject.id') },
+    audience: text(rawQuote!.audience, 'commerce.recovery.audience'),
+  };
+  const subscriptionId = uuid(rawQuote!.subscriptionId, 'commerce.recovery.subscriptionId');
+  if (uuid(rawQuote!.productId, 'commerce.recovery.productId') !== productId) reject('state_changed', 'Quote product differs from recovery product');
+  let quote: CommerceQuote;
+  try { quote = scopedQuote(row.quote, quoteActor, subscriptionId, productId); }
+  catch { return reject('state_changed', 'Issued quote differs from its retained owner scope'); }
+  try { verifyCommerceOrder(quote, order); }
+  catch { return reject('state_changed', 'Provider order differs from the issued quote'); }
+  return { payment, order, quote, quoteRow: row, actor: quoteActor };
+}
+
+/** Settle a captured payment whose purchase never completed (expired quote and/or
+ * unrecorded order). Timeliness is judged from the provider payment itself
+ * (created inside the quote window); upgrade/renew additionally require the
+ * signed capture row, mirroring the user settle path. Idempotent per payment. */
+export async function recoverCapturedCommercePayment(database: Database, provider: CommerceProvider | undefined, operatorActorId: string, productIdValue: string, input: unknown) {
+  const operatorId = uuid(operatorActorId, 'commerce.recovery.operator');
+  const productId = uuid(productIdValue, 'commerce.recovery.productId');
+  const { paymentId, reason } = parseRecoveryInput(input);
+  if (!provider) throw new CatalogPersistenceError('Subscription payment owner unavailable');
+  const { payment, order, quote, quoteRow, actor } = await resolveRecoveryPayment(database, provider, productId, paymentId);
+  if ((payment.amount_refunded ?? 0) !== 0) reject('state_changed', 'Payment has already been refunded');
+  const paymentCreatedMs = integer(payment.created_at * 1000, 'commerce.recovery.paymentCreatedAt', 1);
+  if (paymentCreatedMs < quote.createdAt || paymentCreatedMs + 999 >= quote.validUntil) reject('state_changed', 'Payment was not captured within the quote window');
+  if (payment.amount !== quote.amountMinor || payment.currency !== quote.currency) reject('state_changed', 'Payment amount differs from the issued quote');
+  const already = await evidenceRows(database, 'subscription_commerce_settlements', `command->>provider_payment_id=eq.${paymentId}&limit=2`);
+  if (already.length > 1) fail('Commerce settlement evidence must resolve exactly once');
+  if (already.length === 1) return { kind: 'already_settled' as const, settlementId: text(already[0].id, 'commerce.recovery.settlement'), quoteId: quote.id, subscriptionId: quote.subscriptionId, paymentId };
+  const settledForQuote = await evidenceRows(database, 'subscription_commerce_settlements', `command->>quote_id=eq.${quote.id}&limit=1`);
+  if (settledForQuote.length) reject('state_changed', 'Quote was already settled by another payment; refund this capture instead');
+  let recoveredOrder = false;
+  if (quoteRow.provider_order_id === null) {
+    const orderOperationId = typeof quoteRow.order_operation_id === 'string' ? quoteRow.order_operation_id : null;
+    if (!orderOperationId) reject('state_changed', 'No retained order reservation exists for this quote');
+    const prior = await evidenceRows(database, 'subscription_commerce_operations', `operation_id=eq.${orderOperationId}&limit=2`);
+    if (prior.length !== 1) fail('Retained order reservation unavailable');
+    const originalIdentity = prior[0].identity as Record<string, unknown> | undefined;
+    if (!originalIdentity || (originalIdentity.request as Record<string, unknown> | undefined)?.kind !== 'order') reject('state_changed', 'Retained order reservation differs');
+    const issued = record(await database.rpc('complete_subscription_commerce_order', { p_identity: originalIdentity, p_order: order }),
+      'commerce.recovery.issued', ['kind', 'operationId', 'quoteId', 'order']);
+    if (issued.kind !== 'order' || issued.operationId !== orderOperationId || issued.quoteId !== quote.id) fail('Recovered order acknowledgement differs');
+    recoveredOrder = true;
+  } else if (quoteRow.provider_order_id !== order.id) {
+    reject('state_changed', 'Retained order differs from the provider order for this payment');
+  }
+  const captures = await retainedCaptures(database, quote);
+  const capture = retainedCaptureForPayment(captures, payment.id);
+  if ((quote.purpose === 'upgrade' || quote.purpose === 'renew') && !capture) {
+    reject('state_changed', 'Upgrade or renewal recovery requires the signed capture; refund the payment instead');
+  }
+  const target = quote.purpose !== 'retake' ? await published(database, quote.revisionId, productId) : undefined;
+  const stored = quote.stateVersion === 0 ? null : await readSubscriptionLifecycle(database, quote.subscriptionId, productId, quote.subject);
+  if (stored && (stored.state.version !== quote.stateVersion || stored.state.revisionId !== quote.expectedRevisionId)) reject('state_changed', 'Subscription state changed since the quote was issued');
+  const transition = target && stored && (quote.purpose === 'upgrade' || quote.purpose === 'renew') ? await paidTransition(database, stored, target, quote.revisionId, quote.purpose) : undefined;
+  if ((quote.purpose === 'upgrade' || quote.purpose === 'renew') && !transition) reject('state_changed', 'Initialized subscription transition required before payment');
+  const operationId = await deterministicRecoveryOperationId('settle', paymentId);
+  const identity = {
+    operationId, actorId: actor.actorId, subject: actor.subject, audience: actor.audience, productId,
+    request: { kind: 'settle', subscriptionId: quote.subscriptionId, subject: quote.subject, expectedVersion: quote.stateVersion, expectedRevisionId: quote.expectedRevisionId, quoteId: quote.id, reconcile: true },
+  };
+  const priorSettle = await evidenceRows(database, 'subscription_commerce_operations', `operation_id=eq.${operationId}&limit=2`);
+  if (priorSettle.length === 1 && priorSettle[0].receipt !== null && priorSettle[0].receipt !== undefined) {
+    return { kind: 'settled' as const, operationId, settlementId: operationId, quoteId: quote.id, subscriptionId: quote.subscriptionId, paymentId, purpose: quote.purpose, recoveredOrder, replayed: true };
+  }
+  if (!priorSettle.length) {
+    await database.rpc('reserve_subscription_commerce_operation', {
+      p_identity: identity,
+      p_evidence: { quoteId: quote.id, recovery: { operatorId, reason, paymentId } },
+    }, 'void');
+  }
+  const settlement = verifyCommercePayment(quote, order, payment, operationId, capture ? Date.now() : paymentCreatedMs, capture);
+  await settleVerifiedCommercePayment(database, identity, actor, productId, quote, order, payment, settlement, capture, transition, stored);
+  return { kind: 'settled' as const, operationId, settlementId: operationId, quoteId: quote.id, subscriptionId: quote.subscriptionId, paymentId, purpose: quote.purpose, recoveredOrder };
+}
+
+/** Refund a captured payment that was never settled (stranded second capture or
+ * expired-quote payment the operator chooses not to settle). Full remaining
+ * captured amount; idempotent per payment; recorded as its own evidence kind so
+ * settled-refund readers are unaffected. */
+export async function refundCapturedCommercePayment(database: Database, provider: CommerceProvider | undefined, operatorActorId: string, productIdValue: string, input: unknown) {
+  const operatorId = uuid(operatorActorId, 'commerce.recovery.operator');
+  const productId = uuid(productIdValue, 'commerce.recovery.productId');
+  const { paymentId, reason } = parseRecoveryInput(input);
+  if (!provider) throw new CatalogPersistenceError('Subscription payment owner unavailable');
+  const { payment, quote } = await resolveRecoveryPayment(database, provider, productId, paymentId);
+  const refundable = payment.amount - (payment.amount_refunded ?? 0);
+  if (refundable < 1) reject('state_changed', 'Payment has already been refunded');
+  const settled = await evidenceRows(database, 'subscription_commerce_settlements', `command->>provider_payment_id=eq.${paymentId}&limit=1`);
+  if (settled.length) reject('state_changed', 'Payment already settled; use the normal refund path');
+  const existing = await evidenceRows(database, 'subscription_commerce_capture_refunds', `command->>provider_payment_id=eq.${paymentId}&limit=1`);
+  if (existing.length === 1) {
+    const row = existing[0];
+    return { kind: 'refunded' as const, operationId: text(row.operation_id, 'commerce.recovery.refundOperation'), refundId: text(row.refund_id, 'commerce.recovery.refundId'), paymentId, amountMinor: integer(Number(row.amount_minor), 'commerce.recovery.refundAmount', 1), currency: text(row.currency, 'commerce.recovery.refundCurrency'), replayed: true };
+  }
+  const operationId = await deterministicRecoveryOperationId('refund-without-settlement', paymentId);
+  const refund = await provider.createRefund(paymentId, {
+    amount: refundable, receipt: operationId,
+    notes: { subscription_recovery_refund_operation_id: operationId, subscription_quote_id: quote.id },
+  });
+  if (refund.payment_id !== paymentId || refund.currency !== payment.currency || refund.amount !== refundable
+    || refund.notes.subscription_recovery_refund_operation_id !== operationId || refund.notes.subscription_quote_id !== quote.id) {
+    fail('Provider refund identity differs');
+  }
+  const receipt = record(await database.rpc('record_subscription_commerce_refund_without_settlement', {
+    p_identity: { operationId, actorId: operatorId },
+    p_refund: { quote_id: quote.id, subscription_id: quote.subscriptionId, subject: quote.subject, product_id: productId, provider_payment_id: paymentId, provider_order_id: payment.order_id, refund_id: refund.id, amount_minor: refundable, currency: payment.currency, reason },
+  }), 'commerce.recoveryRefund', ['kind', 'operationId', 'refundId', 'providerPaymentId', 'amountMinor', 'currency']);
+  if (receipt.kind !== 'refund_without_settlement' || receipt.operationId !== operationId || receipt.refundId !== refund.id
+    || receipt.providerPaymentId !== paymentId || Number(receipt.amountMinor) !== refundable || receipt.currency !== payment.currency) {
+    fail('Recovery refund acknowledgement differs');
+  }
+  return { kind: 'refunded' as const, operationId, refundId: refund.id, paymentId, amountMinor: refundable, currency: payment.currency };
 }

@@ -39,10 +39,10 @@ import {
   SubscriptionExecutionDenied
 } from "./lib/subscriptions";
 import { hasServiceFeatureEntitlement, getServiceNumericLimit, getServiceSubscriptionOrg, getServiceSubscriptionCapacity, getServiceUserSubscription } from './lib/subscriptions/service-entitlement';
-import { AuthoringForbidden, registerSubscriptionCommerceEntryContract } from './lib/subscriptions/authoring';
+import { AuthoringForbidden, authorizeSubscriptionAdministrator, registerSubscriptionCommerceEntryContract } from './lib/subscriptions/authoring';
 import { installSubscriptionCatalog, makeSubscriptionCatalogAvailable, retireLegacySubscriptionCatalog } from './lib/subscriptions/catalog-administration';
 import { parseCommerceRequest } from './lib/subscriptions/commerce';
-import { CommerceRejection } from './lib/subscriptions/commerce-persistence';
+import { CommerceRejection, recoverCapturedCommercePayment, refundCapturedCommercePayment } from './lib/subscriptions/commerce-persistence';
 import { listPublishedCatalogForAdministration, readPendingCommerceCheckout } from './lib/subscriptions/consumers';
 import { publishCommittedSubscription, readPlanSyncInventory } from "./lib/subscriptions/projection-sync";
 import { CatalogValidationError } from './lib/subscriptions/validation';
@@ -133,6 +133,16 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     } catch (err: unknown) {
       const errMessage = err instanceof Error ? err.message : String(err);
       console.error(`[SSO] Failed to expire subscriptions: ${errMessage}`);
+    }
+
+    try {
+      const swept = await database.rpc<Record<string, number>>('sweep_stuck_commerce_reservations',
+        { p_before: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString() });
+      const total = Object.values(swept ?? {}).reduce((sum, value) => sum + (typeof value === 'number' ? value : 0), 0);
+      if (total > 0) console.log(`[SSO] Swept ${total} stuck commerce reservation(s)`);
+    } catch (err: unknown) {
+      const errMessage = err instanceof Error ? err.message : String(err);
+      console.error(`[SSO] Commerce reservation sweep unavailable: ${errMessage}`);
     }
 
     try {
@@ -1124,6 +1134,41 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
       if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const };
       // Deterministic rejections cross the RPC boundary as data; error classes do not survive it.
       if (error instanceof CommerceRejection) return { kind: 'rejected' as const, reason: error.code };
+      throw error;
+    }
+  }
+
+  /** Operator capture recovery (super_admin only, re-verified here): settle a
+   * captured payment whose purchase never completed. */
+  async recoverCapturedCommercePayment(accessToken: string, productId: string, input: unknown) {
+    try {
+      const operator = await authorizeSubscriptionAdministrator(this.env, accessToken);
+      const result = await recoverCapturedCommercePayment(db(this.env), this.env.PAYMENT_WORKER, operator, productId, input);
+      if (result.kind === 'settled') {
+        this.ctx.waitUntil(publishCommittedSubscription(db(this.env), this.env.SYNC_QUEUE, this.ctx, result.subscriptionId,
+          result.purpose === 'purchase' ? 'subscription.created' : 'subscription.updated')
+          .catch(() => console.error('[SUBSCRIPTION_SYNC] Committed commerce projection unavailable')));
+      }
+      return result;
+    }
+    catch (error) {
+      if (error instanceof AuthoringForbidden) return { kind: 'forbidden' as const };
+      if (error instanceof CommerceRejection) return { kind: 'rejected' as const, reason: error.code };
+      if (error instanceof CatalogValidationError) return { kind: 'invalid' as const };
+      throw error;
+    }
+  }
+
+  /** Operator refund-without-settlement for stranded captures (super_admin only). */
+  async refundCapturedCommercePayment(accessToken: string, productId: string, input: unknown) {
+    try {
+      const operator = await authorizeSubscriptionAdministrator(this.env, accessToken);
+      return await refundCapturedCommercePayment(db(this.env), this.env.PAYMENT_WORKER, operator, productId, input);
+    }
+    catch (error) {
+      if (error instanceof AuthoringForbidden) return { kind: 'forbidden' as const };
+      if (error instanceof CommerceRejection) return { kind: 'rejected' as const, reason: error.code };
+      if (error instanceof CatalogValidationError) return { kind: 'invalid' as const };
       throw error;
     }
   }

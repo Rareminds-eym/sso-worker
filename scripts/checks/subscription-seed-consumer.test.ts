@@ -22,7 +22,11 @@ try {
   for(const migration of ['20261016120000_entitlement_engine.sql','20270316010000_subscription_enum_features.sql',
     '20270317010000_subscription_plan_projections.sql','20270323020000_subscription_sales_led_projection_terms.sql'])
     await db.exec(read('skillpassport/supabase/migrations/'+migration));
+  // plan_entitlements FKs to the retired plans_cache in this pre-wave fixture
+  // schema; replica mode skips RI checks (real databases dropped that FK in WS3).
+  await db.exec('SET session_replication_role = replica;');
   await db.exec(renderSeeds(catalog).skillpassport);
+  await db.exec('SET session_replication_role = origin;');
   const free=catalog.profiles.find((p:any)=>p.reference==='brd:10:1');
   const pub=catalog.sso.publications.find((p:any)=>p.plan_id===free.planId);
   const projection=catalog.application.projections.find((p:any)=>p.revision_id===pub.revision_id);
