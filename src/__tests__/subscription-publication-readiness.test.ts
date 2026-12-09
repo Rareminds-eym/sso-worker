@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  readPlanPublicationCompleteness, validatePlanPublicationCompleteness, validatePlanRevisionBundle,
+  validatePlanPublicationCompleteness, validatePlanRevisionBundle,
   type CreditPolicyRegistry, type PlanAuthoringContext,
 } from '../lib/subscriptions';
 
@@ -125,33 +125,6 @@ describe('publication completeness preparation', () => {
   });
 });
 
-describe('canonical persisted completeness reader', () => {
-  it('loads actual owner configuration and one immutable bundle using queries only', async () => {
-    const database = client();
-    const result = await readPlanPublicationCompleteness(database, plan.id, revisionId, registry);
-    expect(result.bundle).toEqual(bundle());
-    expect(database.query).toHaveBeenCalledTimes(3);
-    expect(database.query.mock.calls[2][0]).toBe(`subscription_plan_drafts?select=snapshot,included_credits,staged_by,staged_at&id=eq.${revisionId}&limit=2`);
-    expect(result).not.toHaveProperty('eligible');
-  });
-
-  it('rejects missing coverage before reading terms instead of fabricating a policy', async () => {
-    const database = client(); database.query.mockReset().mockResolvedValueOnce([{ id: plan.id,
-      plan_code: plan.code, product_id: plan.productId, applicable_entities: context.audiences,
-      entity_config: { subscription_authoring: configuration().subscription_authoring } }])
-      .mockResolvedValueOnce([{ id: plan.productId }]);
-    await expect(readPlanPublicationCompleteness(database, plan.id, revisionId, registry)).rejects.toThrow('publication.coverage');
-    expect(database.query).toHaveBeenCalledTimes(2);
-  });
-
-  it('surfaces owner failures without retry or a caller-supplied bundle', async () => {
-    const failure = new Error('Owner unavailable');
-    const database = { query: vi.fn().mockRejectedValue(failure) };
-    await expect(readPlanPublicationCompleteness(database, plan.id, revisionId, registry)).rejects.toBe(failure);
-    expect(database.query).toHaveBeenCalledTimes(1);
-  });
-});
-
 describe('configured publication allocation coverage', () => {
   const creditRegistry: CreditPolicyRegistry = {
     ...registry,
@@ -251,17 +224,4 @@ describe('configured publication allocation coverage', () => {
       .toThrow('publication.coverage.allocation.audiences');
   });
 
-  it('loads schema-2 requirements from the canonical plan rather than the submitted bundle', async () => {
-    const input = creditBundle(); input.includedCredits.rules.pop();
-    validatePlanRevisionBundle(input, creditRegistry);
-    const database = { query: vi.fn()
-      .mockResolvedValueOnce([{ id: plan.id, plan_code: plan.code, product_id: plan.productId,
-        applicable_entities: context.audiences, entity_config: { ...configuration(), ...creditConfiguration() } }])
-      .mockResolvedValueOnce([{ id: plan.productId }])
-      .mockResolvedValueOnce([{ snapshot: input.draft, included_credits: input.includedCredits,
-        staged_by: otherId, staged_at: '2026-11-18T12:00:00.123456Z' }]) };
-    await expect(readPlanPublicationCompleteness(database, plan.id, revisionId, creditRegistry))
-      .rejects.toThrow('publication.creditAllocations');
-    expect(database.query).toHaveBeenCalledTimes(3);
-  });
 });

@@ -6,7 +6,7 @@ import { handleVerifyWebhook } from '../../../payments-worker/src/routes/payment
 import type { Env as PaymentEnvironment, VerifiedPaymentWebhook } from '../../../payments-worker/src/types';
 import { db } from '../lib/db';
 import { calculateCommerceRefund, commercePeriodEnd, createCommerceQuote, includedLearnerCapacity, parseCommerceRequest, reconcileCommercePayment, validateCommercePolicy, verifyCommerceOrder, verifyCommercePayment, type CommerceActor, type CommercePolicy, type CommerceProvider, type CommerceQuote } from '../lib/subscriptions/commerce';
-import { CommerceRejection, executeSubscriptionCommerce, readRefundCancellation, readSettledRetake, recordSubscriptionCommerceCapture } from '../lib/subscriptions/commerce-persistence';
+import { CommerceRejection, executeSubscriptionCommerce, readRefundCancellation, readSettledRetake, recordSubscriptionCommerceCapture, recoverCapturedCommercePayment, refundCapturedCommercePayment } from '../lib/subscriptions/commerce-persistence';
 import { decideSubscriptionLifecycle, readSubscriptionLifecycleAccess, type LifecyclePolicy, type LifecycleState } from '../lib/subscriptions/lifecycle';
 import * as lifecyclePersistence from '../lib/subscriptions/lifecycle-persistence';
 
@@ -42,7 +42,7 @@ describe('canonical subscription commerce policy and evidence', () => {
     expect(() => validateCommercePolicy({ ...policy, retake: { ...policy.retake, everyRetake: false } })).toThrow();
   });
   it('quotes every retake separately from retained policy, including first retake', () => {
-    const q = retake(); expect(q.amountMinor).toBe(9900); expect(q.referenceId).toBe(id(10)); expect(q.priceId).toBeNull();
+    const q = retake(); expect(q.amountMinor).toBe(11682); expect(q.referenceId).toBe(id(10)); expect(q.priceId).toBeNull();
     expect(() => createCommerceQuote({ id: id(7), actor, subscriptionId: id(2), productId: id(5), audience: actor.audience, purpose: 'retake', state, planId: id(3), revisionId: id(4), price: null, referenceId: null, policy, now })).toThrow();
   });
   it('rejects foreign subject, inactive scope, seat price and caller policy fields', () => {
@@ -219,6 +219,8 @@ function baseRequest() { return { kind: 'quote', subscriptionId: id(2), subject:
 function fixture() {
   const operations = new Map<string, { identity: unknown; receipt: unknown }>(), quotes = new Map<string, { quote: CommerceQuote; provider_order_id: string | null; order_operation_id?: string | null }>();
   const captures: Record<string, unknown>[] = [];
+  const settlements: Record<string, unknown>[] = [];
+  const captureRefunds: Record<string, unknown>[] = [];
   const rpc = vi.fn(async (name: string, args: Record<string, unknown>): Promise<unknown> => {
     const identity = args.p_identity as { operationId: string; request: { quoteId: string } }, operationId = identity.operationId;
     if (name === 'issue_subscription_commerce_quote' || name === 'issue_subscription_commerce_retake_quote') {
@@ -240,22 +242,40 @@ function fixture() {
       const result = { kind: 'not_issued', operationId, quoteId: q.quote.id, voidedAt: Date.now() }; operations.set(operationId, { identity, receipt: result }); return result;
     }
     if (name === 'settle_subscription_commerce_payment') {
-      const result = { kind: 'settlement', operationId, settlement: args.p_settlement }; operations.set(operationId, { identity, receipt: result }); return result;
+      const result = { kind: 'settlement', operationId, settlement: args.p_settlement }; operations.set(operationId, { identity, receipt: result });
+      const s = args.p_settlement as Record<string, unknown>;
+      settlements.push({ ...structuredClone(s), quote_id: s.quoteId, provider_payment_id: s.providerPaymentId, subscription_id: s.subscriptionId, product_id: s.productId, evidence: structuredClone(s) });
+      return result;
+    }
+    if (name === 'record_subscription_commerce_refund_without_settlement') {
+      const refund = args.p_refund as Record<string, unknown>;
+      const receipt = { kind: 'refund_without_settlement', operationId, refundId: refund.refund_id, providerPaymentId: refund.provider_payment_id, amountMinor: refund.amount_minor, currency: refund.currency };
+      captureRefunds.push({ ...structuredClone(refund), operation_id: operationId, receipt });
+      return receipt;
     }
     throw new Error('Unexpected RPC ' + name);
   });
   const query = vi.fn(async (path: string) => {
     if (path.startsWith('subscriptions?select=id&')) return [];
-    if (path.startsWith('subscription_commerce_operations?')) { const op = /operation_id=eq\.([^&]+)/.exec(path)![1]; return operations.has(op) ? [operations.get(op)!] : []; }
+    if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_commerce_operations')) { const op = /operation_id=eq\.([^&]+)/.exec(path)![1]; const found = operations.get(op); return found ? [{ command: { operation_id: op, ...structuredClone(found) } }] : []; }
     if (path.startsWith('subscription_plan_publication_events?')) return [{ plan_id: id(3), revision_id: id(4), canonical_plan: { id: id(3), code: 'synthetic', productId: id(5), audiences: ['learner'], configuration: { subscription_lifecycle: paidLifecycle, subscription_commerce: policy, subscription_commerce_usage: { schemaVersion: 1, basis: 'time_proportional_service' } } } }];
     if (path.startsWith('subscription_plan_drafts?')) return [{ snapshot: { schemaVersion: 2, id: id(4), plan: { id: id(3), code: 'synthetic', productId: id(5) }, revisionNumber: 1, name: 'Synthetic', audiences: ['learner'], purchaseMode: 'self_service', prices: [price], features: [] } }];
-    if (path.startsWith('subscription_commerce_quotes?')) { const q = /&id=eq\.([^&]+)/.exec(path)![1]; return quotes.has(q) ? [quotes.get(q)!] : []; }
-    if (path.startsWith('subscription_commerce_captures?')) return captures;
+    if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_commerce_quotes')) {
+      const bySubject = /subject(?:->>|-%3E%3E|->%3E%3E)id=eq\.([^&]+)/i.exec(decodeURIComponent(path));
+      if (bySubject) return [...quotes.entries()].filter(([, v]) => v.quote.subject.id === bySubject[1]).map(([q, v]) => ({ command: { ...structuredClone(v), id: q } }));
+      const q = /command-(?:>|%3E)(?:>|%3E)id=eq\.([^&]+)/i.exec(path)![1]; const found = quotes.get(q); return found ? [{ command: { ...structuredClone(found), id: q } }] : [];
+    }
+    if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_commerce_settlements')) {
+      const byQuote = /quote_id=eq\.([^&]+)/.exec(path), byPayment = /provider_payment_id=eq\.([^&]+)/.exec(path), byId = /command-(?:>|%3E)(?:>|%3E)id=eq\.([^&]+)/i.exec(path);
+      return settlements.filter(s => (!byQuote || s.quote_id === byQuote[1]) && (!byPayment || s.provider_payment_id === byPayment[1]) && (!byId || s.id === byId[1])).map(command => ({ command: structuredClone(command) }));
+    }
+    if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_commerce_capture_refunds')) return captureRefunds.map(command => ({ command: structuredClone(command) }));
+    if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_commerce_captures')) return captures.map(command => ({ command: structuredClone(command) }));
     throw new Error('Unexpected query ' + path);
   });
   const database = { query, rpc, queryOne: vi.fn() };
   const provider: CommerceProvider = { createOrder: vi.fn(async () => order(purchase())), getOrder: vi.fn(async () => order(purchase())), getOrdersByReceipt: vi.fn(async () => ({ items: [] as ReturnType<typeof order>[] })), getPayment: vi.fn(async () => payment(purchase())), getOrderPayments: vi.fn(async () => ({ items: [payment(purchase())] })), createRefund: vi.fn(), getRefund: vi.fn() };
-  return { database, provider, operations, rpc, quotes, captures };
+  return { database, provider, operations, rpc, quotes, captures, settlements, captureRefunds };
 }
 describe('actual commerce issuer/provider boundary (isolated database contract)', () => {
   function upgradeFixture() {
@@ -276,7 +296,7 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
         const target = path.includes(`id=eq.${id(40)}`), revisionId = target ? id(40) : state.revisionId, planId = target ? id(30) : state.planId;
         return [{ snapshot: { schemaVersion: 2, id: revisionId, plan: { id: planId, code: 'pln_' + planId.replaceAll('-', ''), productId: state.productId }, revisionNumber: 1, name: 'Synthetic', audiences: ['learner'], purchaseMode: target ? 'self_service' : 'free', prices: target ? [price] : [], features: [] } }] as never;
       }
-      if (path.startsWith('subscription_lifecycle_operations?')) return [{ operation_id: id(9), transaction_id: id(9) }] as never;
+      if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_lifecycle_operations')) return [{ command: { operation_id: id(9), transaction_id: id(9) } }] as never;
       return original(path);
     });
     const request = { ...baseRequest(), purpose: 'upgrade', expectedVersion: 1, revisionId: id(40) };
@@ -323,8 +343,8 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
     expect(readSubscriptionLifecycleAccess(decision.next, paidLifecycle, now).access).toBe('full');
     const prepared = args.p_lifecycle_identity as { request: unknown };
     const receipt = { operationId: id(9), decision, committedAt: new Date(now).toISOString() }, original = f.database.query.getMockImplementation()!;
-    f.database.query.mockImplementation(async path => path.startsWith('subscription_lifecycle_operations?select=identity,receipt')
-      ? [{ identity: args.p_lifecycle_identity, receipt }] as never : original(path));
+    f.database.query.mockImplementation(async path => path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_lifecycle_operations')
+      ? [{ command: { operation_id: id(9), transaction_id: id(9), identity: args.p_lifecycle_identity, receipt } }] as never : original(path));
     vi.setSystemTime(now + policy.quoteValidityMs + 1000);
     // The outer service's existing fulfillment step must become an exact replay,
     // even after the checkout deadline, rather than a second lifecycle mutation.
@@ -344,7 +364,7 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
   });
   it('rejects an initial purchase before quoting or creating an order when the subject already has a current subscription', async () => {
     const f = fixture(), original = f.database.query.getMockImplementation()!;
-    f.database.query.mockImplementation(async path => path.startsWith('subscriptions?select=id&') ? [{ id: id(90) }] : original(path));
+    f.database.query.mockImplementation(async path => path.startsWith('subscriptions?select=id&') ? [{ id: id(90) }] as never : original(path));
     await expect(executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), baseRequest())).rejects.toThrow('explicit lifecycle transition');
     expect(f.rpc).not.toHaveBeenCalled(); expect(f.provider.createOrder).not.toHaveBeenCalled();
     expect(f.database.query).toHaveBeenCalledWith(expect.stringContaining(`user_id=eq.${actor.subject.id}&is_organization_subscription=not.is.true`), undefined, 'json-array');
@@ -365,7 +385,7 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
     const f = fixture();
     await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), baseRequest());
     const original = f.database.query.getMockImplementation()!;
-    f.database.query.mockImplementation(async path => path.startsWith('subscriptions?select=id&') ? [{ id: id(90) }] : original(path));
+    f.database.query.mockImplementation(async path => path.startsWith('subscriptions?select=id&') ? [{ id: id(90) }] as never : original(path));
     await expect(executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(8), { kind: 'order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7) })).rejects.toThrow('explicit lifecycle transition');
     expect(f.provider.createOrder).not.toHaveBeenCalled();
     expect(f.rpc).toHaveBeenCalledTimes(1);
@@ -554,7 +574,7 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
       return original(path);
     });
     const result = await executeSubscriptionCommerce(f.database as never, f.provider, organizationActor, id(5), id(7), { ...baseRequest(), subject: organizationActor.subject });
-    expect(result).toMatchObject({ kind: 'quote', quote: { amountMinor: price.amountMinor, subject: organizationActor.subject, priceId: price.id } });
+    expect(result).toMatchObject({ kind: 'quote', quote: { amountMinor: Math.round(price.amountMinor * 1.18), subject: organizationActor.subject, priceId: price.id } });
     expect(f.provider.createOrder).not.toHaveBeenCalled();
   });
   it('quotes every negotiated paid retake without inventing a public contract price', async () => {
@@ -571,8 +591,8 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
     });
     const request = { kind: 'quote', subscriptionId: state.id, subject: actor.subject, expectedVersion: state.version, expectedRevisionId: state.revisionId, purpose: 'retake', revisionId: state.revisionId, referenceId: id(10) };
     const result = await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), request);
-    expect(result).toMatchObject({ kind: 'quote', quote: { amountMinor: 9900, priceId: null, referenceId: id(10) } });
-    expect(f.rpc).toHaveBeenLastCalledWith('issue_subscription_commerce_retake_quote', expect.objectContaining({ p_quote: expect.objectContaining({ amountMinor: 9900 }) }));
+    expect(result).toMatchObject({ kind: 'quote', quote: { amountMinor: 11682, priceId: null, referenceId: id(10) } });
+    expect(f.rpc).toHaveBeenLastCalledWith('issue_subscription_commerce_retake_quote', expect.objectContaining({ p_quote: expect.objectContaining({ amountMinor: 11682 }) }));
     expect(f.provider.createOrder).not.toHaveBeenCalled();
   });
   it('rejects free, unpaid or foreign negotiated ownership before issuing retake quotes', async () => {
@@ -598,8 +618,8 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
       const f = fixture(), original = f.database.query.getMockImplementation()!;
       f.quotes.set(q.id, { quote: q, provider_order_id: 'order_test123' });
       f.database.query.mockImplementation(async path => {
-        if (path.startsWith('subscription_commerce_settlements?')) return [{ evidence: settlement, quote_id: q.id }] as never;
-        if (path.startsWith('subscription_commerce_usage_valuations?')) throw new Error('Separate valuation read is forbidden');
+        if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_commerce_settlements')) return [{ command: { id: settlement.id, evidence: settlement, quote_id: q.id } }] as never;
+        if (path.includes('kind=eq.subscription_commerce_usage_valuations')) throw new Error('Separate valuation read is forbidden');
         return original(path);
       });
       f.rpc.mockImplementation(async name => { if (name === 'freeze_subscription_commerce_refund') return { amountMinor: 75000, usage, requestedAt: now }; throw new Error('Unexpected RPC'); });
@@ -614,19 +634,19 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
     const f = fixture(), q = purchase(), settlement = verifyCommercePayment(q, order(q), payment(q), id(8), now), original = f.database.query.getMockImplementation()!;
     f.quotes.set(q.id, { quote: q, provider_order_id: 'order_test123' });
     f.database.query.mockImplementation(async path => {
-      if (path.startsWith('subscription_commerce_settlements?')) return [{ evidence: settlement, quote_id: q.id }] as never;
-      if (path.startsWith('subscription_commerce_usage_valuations?')) return [{ settlement_id: id(8), subscription_id: id(2), product_id: id(5), subject: actor.subject, currency: 'INR', amount_minor: 25000, complete: true, through_at: new Date(now).toISOString() }] as never;
-      if (path.startsWith('subscription_commerce_refunds?')) return [{ amount_minor: 30000, status: 'processed' }] as never;
+      if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_commerce_settlements')) return [{ command: { id: settlement.id, evidence: settlement, quote_id: q.id } }] as never;
+      if (path.includes('kind=eq.subscription_commerce_usage_valuations')) return [{ command: { settlement_id: id(8), subscription_id: id(2), product_id: id(5), subject: actor.subject, currency: 'INR', amount_minor: 25000, complete: true, through_at: new Date(now).toISOString() } }] as never;
+      if (path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_commerce_refunds')) return [{ command: { amount_minor: 30000, status: 'processed' } }] as never;
       return original(path);
     });
-    vi.mocked(f.provider.createRefund).mockResolvedValue({ id: 'rfnd_test123', payment_id: settlement.providerPaymentId, amount: 45000, currency: 'INR', status: 'processed', notes: { subscription_refund_operation_id: id(31), subscription_settlement_id: id(8) } });
+    vi.mocked(f.provider.createRefund).mockResolvedValue({ id: 'rfnd_test123', payment_id: settlement.providerPaymentId, amount: 63000, currency: 'INR', status: 'processed', notes: { subscription_refund_operation_id: id(31), subscription_settlement_id: id(8) } });
     f.rpc.mockImplementation(async (name, args) => {
-      if (name === 'freeze_subscription_commerce_refund') { f.operations.set(id(31), { identity: args.p_identity, receipt: null }); return { amountMinor: 45000, requestedAt: now, usage: { settlement_id: id(8), subscription_id: id(2), product_id: id(5), subject: actor.subject, currency: 'INR', amount_minor: 25000, complete: true, through_at: new Date(now).toISOString() } }; }
+      if (name === 'freeze_subscription_commerce_refund') { f.operations.set(id(31), { identity: args.p_identity, receipt: null }); return { amountMinor: 63000, requestedAt: now, usage: { settlement_id: id(8), subscription_id: id(2), product_id: id(5), subject: actor.subject, currency: 'INR', amount_minor: 25000, complete: true, through_at: new Date(now).toISOString() } }; }
       if (name === 'confirm_subscription_commerce_refund') return { kind: 'refund', operationId: id(31), status: 'processed', accessRevoked: true };
       throw new Error('Unexpected RPC');
     });
     const result = await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(31), { kind: 'refund', subscriptionId: id(2), subject: actor.subject, expectedVersion: 1, expectedRevisionId: id(4), settlementId: id(8) });
-    expect(f.provider.createRefund).toHaveBeenCalledExactlyOnceWith(settlement.providerPaymentId, { amount: 45000, receipt: id(31), notes: { subscription_refund_operation_id: id(31), subscription_settlement_id: id(8) } });
+    expect(f.provider.createRefund).toHaveBeenCalledExactlyOnceWith(settlement.providerPaymentId, { amount: 63000, receipt: id(31), notes: { subscription_refund_operation_id: id(31), subscription_settlement_id: id(8) } });
     expect(result).toEqual({ kind: 'refund', operationId: id(31), status: 'processed', accessRevoked: true });
   });
   it('issues from immutable publication, creates bound order and reads provider evidence before settlement', async () => {
@@ -634,10 +654,10 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
     await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), baseRequest());
     const common = { subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4) };
     await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(8), { ...common, kind: 'order', quoteId: id(7) });
-    expect(f.provider.createOrder).toHaveBeenCalledWith({ amount: 100000, currency: 'INR', receipt: id(7), notes: { subscription_quote_id: id(7), subscription_id: id(2) } });
+    expect(f.provider.createOrder).toHaveBeenCalledWith({ amount: 118000, currency: 'INR', receipt: id(7), notes: { subscription_quote_id: id(7), subscription_id: id(2) } });
     await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(9), { ...common, kind: 'settle', quoteId: id(7), paymentId: 'pay_test123' });
     expect(f.provider.getPayment).toHaveBeenCalledWith('pay_test123');
-    expect(f.rpc).toHaveBeenLastCalledWith('settle_subscription_commerce_payment', expect.objectContaining({ p_settlement: expect.objectContaining({ amountMinor: 100000, subject: actor.subject }) }));
+    expect(f.rpc).toHaveBeenLastCalledWith('settle_subscription_commerce_payment', expect.objectContaining({ p_settlement: expect.objectContaining({ amountMinor: 118000, subject: actor.subject }) }));
   });
   it('explicitly reconciles a retained order without a callback and resumes the same pending operation', async () => {
     vi.useFakeTimers(); vi.setSystemTime(now); const f = fixture();
@@ -661,7 +681,7 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
     f.quotes.get(id(7))!.provider_order_id = 'order_test123';
     f.captures.push({
       event_id: 'a'.repeat(64), quote_id: id(7), provider_payment_id: 'pay_test123', provider_order_id: 'order_test123',
-      captured_at_ms: now + 1000, payment_created_at_ms: now, amount_minor: price.amountMinor, currency: price.currency
+      captured_at_ms: now + 1000, payment_created_at_ms: now, amount_minor: Math.round(price.amountMinor * 1.18), currency: price.currency
     });
     vi.setSystemTime(now + policy.quoteValidityMs + 10000);
     const request = { kind: 'settle', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7), reconcile: true };
@@ -679,7 +699,7 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
     f.quotes.get(id(7))!.provider_order_id = 'order_test123';
     if (Object.keys(altered).length) f.captures.push({
       event_id: 'a'.repeat(64), quote_id: id(7), provider_payment_id: 'pay_test123', provider_order_id: 'order_test123',
-      captured_at_ms: now + 1000, payment_created_at_ms: now, amount_minor: price.amountMinor, currency: price.currency, ...altered
+      captured_at_ms: now + 1000, payment_created_at_ms: now, amount_minor: Math.round(price.amountMinor * 1.18), currency: price.currency, ...altered
     });
     vi.setSystemTime(now + policy.quoteValidityMs + 10000);
     await expect(executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(9), {
@@ -725,11 +745,11 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
     expect(f.rpc.mock.calls.some(([name]) => name === 'settle_subscription_commerce_payment')).toBe(false);
   });
   it('reads only positive processed scoped refund cancellation and owner-bound retake proof', async () => {
-    const database = { query: vi.fn(async () => [{ subscription_id: id(2), product_id: id(5), subject: actor.subject, amount_minor: 1, status: 'processed' }]), rpc: vi.fn(), queryOne: vi.fn() };
+    const database = { query: vi.fn(async () => [{ command: { subscription_id: id(2), product_id: id(5), subject: actor.subject, amount_minor: 1, status: 'processed' } }]), rpc: vi.fn(), queryOne: vi.fn() };
     expect(await readRefundCancellation(database as never, id(2), id(5), actor.subject)).toBe(true);
     await expect(readRefundCancellation(database as never, id(2), id(90), actor.subject)).rejects.toThrow();
     const q = retake(), s = verifyCommercePayment(q, order(q), payment(q), id(8), now);
-    database.query.mockResolvedValue([{ evidence: s }] as never);
+    database.query.mockResolvedValue([{ command: { id: s.id, evidence: s } }] as never);
     expect(await readSettledRetake(database as never, id(8), id(2), id(5), actor.subject, id(10))).toEqual(s);
     await expect(readSettledRetake(database as never, id(8), id(2), id(5), actor.subject, id(11))).rejects.toThrow();
   });
@@ -742,7 +762,7 @@ describe('server-authorized promo quote pricing', () => {
     const result = await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), {
       ...baseRequest(), priceAdjustmentMinor: amount - price.amountMinor,
     });
-    expect(result).toMatchObject({ kind: 'quote', quote: { amountMinor: amount } });
+    expect(result).toMatchObject({ kind: 'quote', quote: { amountMinor: Math.round(amount * 1.18) } });
     expect(f.provider.createOrder).not.toHaveBeenCalled();
   });
   it.each([-100000, -100001, 1000001, 0.5, NaN])('rejects unsafe adjustment %s before issuing a quote', async adjustment => {
@@ -751,5 +771,80 @@ describe('server-authorized promo quote pricing', () => {
       ...baseRequest(), priceAdjustmentMinor: adjustment,
     })).rejects.toThrow();
     expect(f.provider.createOrder).not.toHaveBeenCalled();
+  });
+});
+
+describe('operator captured-money recovery and checkout fence', () => {
+  async function unrecordedOrderFixture() {
+    const f = fixture();
+    await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), baseRequest());
+    const createOrder = vi.mocked(f.provider.createOrder).mockRejectedValueOnce(new Error('provider timeout'));
+    await expect(executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(8), {
+      kind: 'order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7),
+    })).rejects.toThrow('provider timeout');
+    createOrder.mockResolvedValue(order(purchase()));
+    return f;
+  }
+  it('settles an expired-quote capture after recording the unrecorded order', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(now); const f = await unrecordedOrderFixture();
+    const q = f.quotes.get(id(7))!.quote;
+    vi.setSystemTime(q.validUntil + 60000);
+    const result = await recoverCapturedCommercePayment(f.database as never, f.provider, id(99), id(5), { paymentId: 'pay_test123', reason: 'customer charged, plan not activated' });
+    expect(result).toMatchObject({ kind: 'settled', quoteId: q.id, paymentId: 'pay_test123', recoveredOrder: true });
+    expect(f.quotes.get(id(7))!.provider_order_id).toBe('order_test123');
+    expect(f.rpc).toHaveBeenCalledWith('complete_subscription_commerce_order', expect.objectContaining({ p_identity: expect.objectContaining({ operationId: id(8) }) }));
+    const settleCall = f.rpc.mock.calls.find(([name, args]) => name === 'reserve_subscription_commerce_operation' && (args.p_evidence as { recovery?: unknown }).recovery !== undefined)!;
+    expect(settleCall).toBeDefined();
+    expect(settleCall[1].p_evidence).toMatchObject({ quoteId: q.id, recovery: { operatorId: id(99), paymentId: 'pay_test123' } });
+  });
+  it('rejects operator settle for a payment captured outside the quote window', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(now); const f = await unrecordedOrderFixture();
+    const q = f.quotes.get(id(7))!.quote;
+    vi.mocked(f.provider.getPayment).mockResolvedValue({ ...payment(q), created_at: Math.floor((q.validUntil + 60000) / 1000) });
+    await expect(recoverCapturedCommercePayment(f.database as never, f.provider, id(99), id(5), { paymentId: 'pay_test123', reason: 'late capture' }))
+      .rejects.toMatchObject({ code: 'state_changed' });
+  });
+  it('refunds a stranded capture without settlement exactly once', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(now); const f = await unrecordedOrderFixture();
+    const q = f.quotes.get(id(7))!.quote;
+    vi.mocked(f.provider.createRefund).mockImplementation(async (_paymentId: string, input: { amount: number; receipt: string; notes: Record<string, string> }) => ({
+      id: 'rfnd_test123', payment_id: 'pay_test123', amount: input.amount, currency: 'INR', status: 'processed', notes: input.notes,
+    }));
+    const first = await refundCapturedCommercePayment(f.database as never, f.provider, id(99), id(5), { paymentId: 'pay_test123', reason: 'double payment' });
+    expect(first).toMatchObject({ kind: 'refunded', refundId: 'rfnd_test123', amountMinor: q.amountMinor, paymentId: 'pay_test123' });
+    const second = await refundCapturedCommercePayment(f.database as never, f.provider, id(99), id(5), { paymentId: 'pay_test123', reason: 'double payment' });
+    expect(second).toMatchObject({ kind: 'refunded', refundId: 'rfnd_test123', replayed: true });
+    expect(f.provider.createRefund).toHaveBeenCalledTimes(1);
+  });
+  it('fences a second order while another checkout is open, then allows it after settlement', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(now); const f = fixture();
+    await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), baseRequest());
+    await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(8), {
+      kind: 'order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7),
+    });
+    await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(11), baseRequest());
+    await expect(executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(12), {
+      kind: 'order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(11),
+    })).rejects.toMatchObject({ code: 'operation_pending' });
+    expect(f.provider.createOrder).toHaveBeenCalledTimes(1);
+  });
+  it('settles the payment matching its own capture when a quote has two captures', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(now); const f = fixture();
+    await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), baseRequest());
+    await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(8), {
+      kind: 'order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7),
+    });
+    const q = f.quotes.get(id(7))!.quote;
+    const captureRow = (paymentId: string, eventId: string) => ({
+      event_id: eventId, quote_id: q.id, provider_payment_id: paymentId, provider_order_id: 'order_test123',
+      captured_at_ms: now, payment_created_at_ms: now, amount_minor: q.amountMinor, currency: q.currency,
+    });
+    f.captures.push(captureRow('pay_first', 'a'.repeat(64)), captureRow('pay_second', 'b'.repeat(64)));
+    vi.mocked(f.provider.getPayment).mockResolvedValue({ ...payment(q), id: 'pay_second' });
+    vi.setSystemTime(q.validUntil + 60000);
+    const result = await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(9), {
+      kind: 'settle', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7), paymentId: 'pay_second',
+    });
+    expect(result).toMatchObject({ kind: 'settlement', settlement: { providerPaymentId: 'pay_second' } });
   });
 });

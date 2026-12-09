@@ -150,32 +150,6 @@ export function loadCatalogOwnerInputs() { return validateCatalogOwnerInputs(own
 export interface CatalogRevisionBinding {
   reference: string; revisionId: string; productId: string; audiences: readonly string[];
 }
-/** Explicit revision identities come from retained publications and prepared drafts, never plan names or prices. */
-export function bindCatalogUpgradeChanges(inputs: CatalogOwnerInputs, retained: readonly CatalogRevisionBinding[],
-  targets: readonly (CatalogRevisionBinding & { purchaseMode: string })[]) {
-  const targetMap = new Map(targets.map(target => [target.reference, target]));
-  if (targetMap.size !== targets.length) invalid('upgrade.targets', 'unique catalog references required');
-  const changes: { fromRevisionId: string; toRevisionId: string; operation: 'upgrade' }[] = [];
-  const seen = new Set<string>();
-  for (const [reference, destinations] of inputs.upgradePaths) {
-    const sources = retained.filter(source => source.reference === reference);
-    if (!sources.length) invalid('upgrade.sources', `retained revision required for ${reference}`);
-    for (const source of sources) for (const destination of destinations) {
-      const target = targetMap.get(destination);
-      if (!target || target.purchaseMode !== 'self_service' || target.productId !== source.productId
-        || !source.audiences.length || source.audiences.length !== target.audiences.length
-        || source.audiences.some(audience => !target.audiences.includes(audience))) invalid('upgrade.targets', 'same product, audience and self-service terms required');
-      const fromRevisionId = uuid(source.revisionId, 'upgrade.from'), toRevisionId = uuid(target.revisionId, 'upgrade.to');
-      uuid(source.productId, 'upgrade.product');
-      if (fromRevisionId === toRevisionId) invalid('upgrade.targets', 'an upgrade must change revision');
-      const key = `${fromRevisionId}:${toRevisionId}`;
-      if (seen.has(key)) invalid('upgrade.sources', 'duplicate retained revision mapping');
-      seen.add(key); changes.push({ fromRevisionId, toRevisionId, operation: 'upgrade' });
-    }
-  }
-  return changes;
-}
-
 /** Join one saved source mapping to the approved owner inputs. Registry and live
  * role registration remain the caller's authority; this never registers anything. */
 export function resolveCatalogOwnerContract(source: BrdCatalogProfile, saved: SavedCatalogProfile, inputs: CatalogOwnerInputs,

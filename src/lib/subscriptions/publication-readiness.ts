@@ -165,15 +165,3 @@ export function validatePlanPublicationCompleteness(
   return bundle;
 }
 
-/** Read-only preparation against a persisted immutable revision. Performs no RPC, activation or retry. */
-export async function readPlanPublicationCompleteness(
-  client: { query: (...args: Parameters<DbClient['query']>) => Promise<unknown[]> },
-  planId: string, revisionId: string, registry: CreditPolicyRegistry,
-): Promise<StagedPlanRevisionBundle> {
-  const { context, configuration } = await readPlanAuthoringSnapshot(client, planId);
-  // Reject absent or invalid coverage before loading immutable terms.
-  requiredCoverage(configuration, context, registry);
-  const staged = await readPlanRevisionBundle(client, revisionId, registry);
-  validatePlanPublicationCompleteness(staged.bundle, context, configuration, registry);
-  return staged;
-}

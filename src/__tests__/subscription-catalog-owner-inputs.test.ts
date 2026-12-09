@@ -174,7 +174,8 @@ describe('approved catalog owner inputs', () => {
     const roles = (configuration.subscription_execution as { operationRoles: Record<string, string[]> }).operationRoles;
     expect(roles.upgrade).toEqual(['owner', 'company_admin']);
     expect(roles.consume).toEqual(['owner', 'company_admin', 'recruiter', 'hr']);
-    for (const operation of ['allocate', 'expire', 'payment_failed', 'suspend', 'reactivate']) expect(roles).not.toHaveProperty(operation);
+    for (const operation of ['allocate', 'expire', 'payment_failed', 'suspend']) expect(roles).not.toHaveProperty(operation);
+    expect(roles.reactivate).toEqual(['owner', 'company_admin']);
     expect((configuration.subscription_commerce as { quoteValidityMs: number }).quoteValidityMs).toBe(inputsJson.quoteValidityMs);
   });
   it('places one contextual BRD section 19 badge per audience and none elsewhere', () => {

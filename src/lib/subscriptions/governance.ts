@@ -1,6 +1,7 @@
 import type { Env } from '../../types';
 import { readSubscriptionExecution, SubscriptionExecutionDenied } from './credit-execution';
 import { array, choice, integer, invalid, record, text, uuid } from './validation';
+import { evidenceRows } from './operations-read';
 
 const PAGE_SIZE = 50;
 const object = (value: unknown, path: string) => record(value, path,
@@ -16,14 +17,13 @@ export async function readSubscriptionAudit(env: Env, token: unknown, subscripti
   const context = await readSubscriptionExecution(env, token, subscriptionId, productId, 'audit');
   if (context.access === 'suspended') throw new SubscriptionExecutionDenied();
   const cursor = after === null ? null : uuid(after, 'audit.cursor');
-  const rows = array(await context.database.query<Record<string, unknown>>(
-    'subscription_lifecycle_operations?select=operation_id,subscription_id,actor_id,transaction_id,kind,receipt,committed_at'
-    + `&subscription_id=eq.${context.state.id}&order=operation_id.asc&limit=${PAGE_SIZE}`
-    + (cursor ? `&operation_id=gt.${cursor}` : ''), undefined, 'json-array'), 'audit.rows');
+  const rows = array(await evidenceRows(context.database, 'subscription_lifecycle_operations',
+    `command->>subscription_id=eq.${context.state.id}&order=operation_id.asc&limit=${PAGE_SIZE}`
+    + (cursor ? `&operation_id=gt.${cursor}` : '')), 'audit.rows');
   if (rows.length > PAGE_SIZE) invalid('audit.rows', 'response budget exceeded');
   let previous = cursor;
   const items = rows.map(raw => {
-    const row = record(raw, 'audit.row', ['operation_id', 'subscription_id', 'actor_id', 'transaction_id', 'kind', 'receipt', 'committed_at']);
+    const row = record(raw, 'audit.row', ['operation_id', 'subscription_id', 'actor_id', 'transaction_id', 'kind', 'identity', 'receipt', 'committed_at']);
     const operationId = uuid(row.operation_id, 'audit.operationId');
     if ((previous && operationId <= previous) || row.subscription_id !== context.state.id) invalid('audit.row', 'scope or cursor differs');
     previous = operationId;
