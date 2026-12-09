@@ -5,7 +5,8 @@ compatibility_flags = ["nodejs_compat"]
 
 [dev]
 port = 8787
-inspector_port = 9227
+# Avoid Windows/Hyper-V excluded ports in the 92xx range.
+inspector_port = 19227
 
 [observability]
 enabled = true
