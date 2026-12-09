@@ -11,7 +11,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(database.query).mockResolvedValue([transaction]);
   vi.mocked(database.queryOne).mockResolvedValue(subscription);
-  vi.mocked(database.rpc).mockResolvedValue({ subscription, transaction_id: 'tx', already_fulfilled: false, is_upgrade: false });
+  vi.mocked(database.rpc).mockResolvedValue({ subscription, transaction_id: 'tx', already_fulfilled: false, is_upgrade: false } as never);
 });
 it('delegates activation and payment evidence to one atomic database RPC', async () => {
   await expect(fulfillSubscriptionPayment(database, input)).resolves.toMatchObject({ transaction_id: 'tx' });
@@ -45,7 +45,7 @@ it('returns no fulfillment for a new payment, without manufacturing success', as
   await expect(readSubscriptionPayment(database, input)).resolves.toBeNull();
 });
 it('does not accept success-shaped malformed activation results', async () => {
-  vi.mocked(database.rpc).mockResolvedValue({ success: true });
+  vi.mocked(database.rpc).mockResolvedValue({ success: true } as never);
   await expect(fulfillSubscriptionPayment(database, input)).rejects.toThrow('Invalid subscription fulfillment');
 });
 it('does not forward database row details containing payment proof', async () => {

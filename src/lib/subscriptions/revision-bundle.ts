@@ -39,7 +39,7 @@ function receipt(value: unknown, registry: CreditPolicyRegistry): StagedPlanRevi
 
 /** Trusted internal caller must authorize the actor and load scoped registries before this call. */
 export async function stagePlanRevisionBundle(
-  client: { rpc: (...args: Parameters<DbClient['rpc']>) => Promise<unknown> },
+  client: Pick<DbClient, 'rpc'>,
   value: unknown, registry: CreditPolicyRegistry, actorId: string,
 ): Promise<StagedPlanRevisionBundle> {
   const bundle = validatePlanRevisionBundle(value, registry), stagedBy = uuid(actorId, 'actorId');

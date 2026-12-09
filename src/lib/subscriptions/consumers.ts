@@ -3,16 +3,30 @@ import { db, type DbClient } from '../db';
 import { authorizeSubscriptionAdministrator, createPlanAuthoringRegistry } from './authoring';
 import { validatePlanAuthoringSnapshot } from './authoring-context';
 import { validateCreditAuthoringContext } from './credit-authoring-context';
-import { readSubscriptionActionBindings, readSubscriptionActor, readSubscriptionExecution, SubscriptionExecutionDenied } from './credit-execution';
+import { readSubscriptionActionBindings, readSubscriptionActor, readSubscriptionExecutionForOwner, SubscriptionExecutionDenied } from './credit-execution';
+import { evidenceRows } from './operations-read';
 import { publicationPresentationKeys, readAddOnFeatureKeys, readCourseLtePreview, readFeatureDisclosures, readSalesStartingPrice, validatePlanPublicationCompleteness } from './publication-readiness';
 import { readPlanRevisionBundles } from './revision-bundle';
 import type { PlanRevisionBundle } from './revision-bundle';
 import { loadCatalogAudiences, resolveCatalogAudience } from './catalog-audience';
 import { loadCatalogOwnerInputs } from './catalog-owner-inputs';
 import { MAX_PROMO_ADJUSTMENT_MINOR } from './commerce';
-import { validatePresentationCopy } from './hybrid-offer';
 import { loadTaxPolicy, type TaxPolicy } from './tax-policy';
 import { array, choice, integer, invalid, record, text, uuid } from './validation';
+
+export interface PresentationCopy {
+  readonly tagline: string; readonly positioning: string; readonly description: string;
+  readonly priceText: string; readonly termsNote: string; readonly highlights: readonly string[];
+}
+
+export function validatePresentationCopy(value: unknown, path: string): PresentationCopy {
+  const input = record(value, path, ['tagline', 'positioning', 'description', 'priceText', 'termsNote', 'highlights']);
+  const field = (key: string, max: number) => { const result = text(input[key], `${path}.${key}`); if (result.length > max) invalid(`${path}.${key}`, 'copy too long'); return result; };
+  const highlights = array(input.highlights, `${path}.highlights`).map((item, index) => text(item, `${path}.highlights[${index}]`));
+  if (!highlights.length || highlights.length > 12 || highlights.some(item => item.length > 120)) invalid(`${path}.highlights`, 'one to twelve short highlights required');
+  return Object.freeze({ tagline: field('tagline', 120), positioning: field('positioning', 60), description: field('description', 600),
+    priceText: field('priceText', 40), termsNote: field('termsNote', 300), highlights: Object.freeze(highlights) });
+}
 
 const PAGE_SIZE = 50; // Operational response budget, not a commercial limit.
 const lifecycleOperations = ['upgrade', 'renew', 'downgrade', 'cancel', 'expire', 'payment_failed', 'suspend', 'reactivate'] as const;
@@ -25,7 +39,7 @@ function cursorValue(value: unknown): string | null {
 export async function listSubscriptionExecutions(env: Env, token: unknown, productId: unknown, cursor?: unknown) {
   const owner = await readSubscriptionActor(env, token), product = uuid(productId, 'product'), after = cursorValue(cursor);
   const rows = await owner.database.query<Record<string, unknown>>(
-    'subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,plan_id,status,lifecycle_state,plan_revision_id'
+    'subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,plan_id,status,lifecycle_version,plan_revision_id'
     + `&product_id=eq.${product}&or=(and(is_organization_subscription.is.true,organization_id.eq.${owner.orgId}),and(is_organization_subscription.not.is.true,user_id.eq.${owner.actorId}))`
     + `&order=id.asc&limit=${PAGE_SIZE}` + (after ? `&id=gt.${after}` : ''), undefined, 'json-array');
   if (!Array.isArray(rows) || rows.length > PAGE_SIZE) throw new Error('Subscription discovery exceeded response budget');
@@ -36,7 +50,7 @@ export async function listSubscriptionExecutions(env: Env, token: unknown, produ
   }[] = [];
   let last = after;
   for (const raw of rows) {
-    const row = record(raw, 'subscription', ['id', 'user_id', 'organization_id', 'is_organization_subscription', 'product_id', 'plan_id', 'status', 'lifecycle_state', 'plan_revision_id']);
+    const row = record(raw, 'subscription', ['id', 'user_id', 'organization_id', 'is_organization_subscription', 'product_id', 'plan_id', 'status', 'lifecycle_version', 'plan_revision_id']);
     const id = uuid(row.id, 'subscription.id'), planId = uuid(row.plan_id, 'subscription.planId');
     const subject = row.is_organization_subscription === true
       ? { kind: 'organization' as const, id: uuid(row.organization_id, 'subscription.organization') }
@@ -47,13 +61,13 @@ export async function listSubscriptionExecutions(env: Env, token: unknown, produ
     }
     last = id;
     const status = choice(row.status, 'subscription.status', statuses);
-    if (row.lifecycle_state === null) {
+    if (row.lifecycle_version === null || row.lifecycle_version === undefined) {
       if (row.plan_revision_id !== null) throw new Error('Incomplete lifecycle binding');
       items.push({ id, planId, productId: product, subject, status, kind: 'uninitialized', revisionId: null, version: null, lifecycleOperations: [] });
       continue;
     }
     try {
-      const context = await readSubscriptionExecution(env, token, id, product);
+      const context = await readSubscriptionExecutionForOwner(owner, id, product);
       if (context.state.planId !== planId || context.state.revisionId !== row.plan_revision_id
         || context.state.status !== status || context.subject.id !== subject.id || context.subject.kind !== subject.kind) {
         throw new Error('Subscription discovery changed while reading authoritative state');
@@ -62,8 +76,10 @@ export async function listSubscriptionExecutions(env: Env, token: unknown, produ
         context.execution.operationRoles && typeof context.execution.operationRoles === 'object'
           ? Object.keys(context.execution.operationRoles) : []);
       const permitted = lifecycleOperations.filter(operation => {
-        if (!Object.hasOwn(roles, operation)) return false; // Absent permission is never granted.
-        const configured = array(roles[operation], 'execution.operationRoles').map(value => {
+        // Pre-reactivate catalogs imply reactivate from cancel (see credit-execution).
+        const key = operation === 'reactivate' && !Object.hasOwn(roles, 'reactivate') ? 'cancel' : operation;
+        if (!Object.hasOwn(roles, key)) return false; // Absent permission is never granted.
+        const configured = array(roles[key], 'execution.operationRoles').map(value => {
           if (typeof value !== 'string' || !value.trim() || value !== value.trim()) invalid('execution.role', 'explicit role required');
           return value;
         });
@@ -237,4 +253,55 @@ export async function listPublishedCatalogForAdministration(env: Env, token: unk
   const actorId = await authorizeSubscriptionAdministrator(env, token);
   const product = uuid(productId, 'product'), after = cursorValue(cursor);
   return { schemaVersion: 1 as const, actorId, productId: product, ...(await readPublishedPage(db(env), product, features, after, () => true)) };
+}
+
+const commerceQuoteKeys = ['id','actorId','subscriptionId','productId','subject','audience','stateVersion','expectedRevisionId','planId','revisionId','purpose','referenceId','priceId','amountMinor','currency','minorUnit','periodStartsAt','periodEndsAt','createdAt','validUntil'] as const;
+
+/**
+ * Server-side checkout recovery: the newest unfinished quote operation for this
+ * actor (+product), with its linked order/settle operations. Replaces browser
+ * session-storage journals as the recovery source (the journal remains a
+ * same-tab tamper-evidence cache; the server operations log is authoritative).
+ * Returns { pending: false } when nothing is recoverable.
+ */
+export async function readPendingCommerceCheckout(env: Env, token: unknown, productId: unknown) {
+  const owner = await readSubscriptionActor(env, token), product = uuid(productId, 'product');
+  const now = Date.now();
+  const operations = (filter: string) => evidenceRows(owner.database, 'subscription_commerce_operations', filter);
+  const quotes = await operations(
+    `command->identity->>actorId=eq.${owner.actorId}&command->identity->>productId=eq.${product}`
+    + `&command->identity->request->>kind=eq.quote&order=committed_at.desc&limit=5`);
+  for (const candidate of quotes) {
+    const quote = record(candidate.evidence, 'pending.quote', commerceQuoteKeys);
+    const identity = record(candidate.identity, 'pending.identity', ['operationId','actorId','subject','audience','productId','request']);
+    const subject = record(quote.subject, 'pending.quote.subject', ['kind', 'id']);
+    if (quote.actorId !== owner.actorId || quote.productId !== product
+      || (subject.kind === 'user' ? subject.id !== owner.actorId : subject.id !== owner.orgId)) continue;
+    const quoteId = uuid(quote.id, 'pending.quote.id');
+    const byQuote = (kind: string) => operations(
+      `command->identity->>actorId=eq.${owner.actorId}&command->identity->request->>kind=eq.${kind}`
+      + `&command->identity->request->>quoteId=eq.${quoteId}&order=committed_at.desc&limit=2`);
+    const settles = await byQuote('settle');
+    if (settles.some(row => row.receipt !== null && row.receipt !== undefined)) return { pending: false } as const;
+    const orders = await byQuote('order');
+    const orderRow = orders.find(row => row.receipt !== null && row.receipt !== undefined);
+    const validUntil = integer(quote.validUntil, 'pending.quote.validUntil');
+    if (!orderRow && validUntil <= now) continue; // abandoned expired quote: keep scanning older candidates
+    const settleRow = settles[0];
+    const settleRequest = settleRow ? record(record(settleRow.identity, 'pending.settleIdentity', ['operationId','actorId','subject','audience','productId','request']).request, 'pending.settleRequest',
+      ['kind','subscriptionId','subject','expectedVersion','expectedRevisionId','quoteId','paymentId','reconcile']) : null;
+    return {
+      pending: true as const,
+      quoteOperationId: uuid(candidate.operationId, 'pending.quoteOperationId'),
+      orderOperationId: orderRow ? uuid(orderRow.operation_id, 'pending.orderOperationId') : null,
+      settlementOperationId: settleRow ? uuid(settleRow.operation_id, 'pending.settlementOperationId') : null,
+      phase: orderRow || settleRow ? 'order_requested' as const : 'quote' as const,
+      intent: record(identity.request, 'pending.intent', Object.keys(record(identity.request, 'pending.intent.keys', ['kind','purpose','subscriptionId','subject','expectedVersion','expectedRevisionId','revisionId','priceId','referenceId','priceAdjustmentMinor']))),
+      quote,
+      order: orderRow ? record(orderRow.receipt, 'pending.orderReceipt', ['kind','operationId','quoteId','order']) : null,
+      paymentId: typeof settleRequest?.paymentId === 'string' ? settleRequest.paymentId : null,
+      settlementRequest: settleRow ? settleRequest : null,
+    };
+  }
+  return { pending: false } as const;
 }

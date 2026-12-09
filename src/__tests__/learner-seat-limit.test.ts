@@ -48,9 +48,7 @@ const env = {
 function mockSeatQueries(options: { seatCount: number | null; usedLearners: number }) {
 	state.query.mockImplementation(async (path: string) => {
 		if (path.startsWith("subscriptions?")) {
-			return options.seatCount === null
-				? []
-				: [{ id: "sub-1", seat_count: options.seatCount, status: "active" }];
+			return [{ id: "sub-1", seat_count: options.seatCount, status: "active" }];
 		}
 		if (path.startsWith("roles?name=eq.learner")) {
 			return [{ id: LEARNER_ROLE_ID }];
@@ -93,6 +91,13 @@ describe("learner seat limit enforcement", () => {
 			limit: 10,
 			remaining: 2,
 		});
+	});
+
+	it("denies when the organization has no subscription at all", async () => {
+		mockSeatQueries({ seatCount: 10, usedLearners: 0 });
+		state.query.mockImplementation(async (path: string) => path.startsWith("subscriptions?") ? [] : []);
+		const res = await checkLearnerSeatAvailability({ query: state.query } as never, ORG_ID, 1);
+		expect(res).toMatchObject({ allowed: false, limited: true, limit: 0, remaining: 0 });
 	});
 
 	it("blocks manual learner creation when 10/10 seats are used", async () => {

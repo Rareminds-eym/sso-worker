@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import proposal from '../../../audit-evidence/local-subscription-db-audit/catalog-rollout.json';
 import approved from '../../config/subscriptions/approved-policy.json';
 import { loadBrdCatalog } from '../lib/subscriptions/brd-catalog';
-import { compileCatalogProfile, compileCatalogRollout, loadApprovedSubscriptionPolicy, validateApprovedSubscriptionPolicy, validateCatalogTransition } from '../lib/subscriptions/catalog-rollout';
+import { compileCatalogProfile, loadApprovedSubscriptionPolicy, validateApprovedSubscriptionPolicy } from '../lib/subscriptions/catalog-rollout';
 import type { CatalogProfileProposal } from '../lib/subscriptions/catalog-rollout';
 import type { BrdCatalogProfile } from '../lib/subscriptions/brd-catalog';
 import type { CreditPolicyRegistry } from '../lib/subscriptions/credit-policy';
@@ -165,33 +165,6 @@ describe('owner publication compiler', () => {
     }, includedCredits: { schemaVersion: 1, id: '50000000-0000-4000-8000-000000000001', revisionId, funding: 'included', rules: [] } } };
     expect(() => compileCatalogProfile(source, changed, context, config, registry)).toThrow('source quantity differs');
   });
-  it('requires exact full-profile cardinality and refuses the real blocked proposal', () => {
-    expect(() => compileCatalogRollout(loadBrdCatalog(), [], () => ({ context, configuration: config, registry }))).toThrow('complete');
-    expect(() => compileCatalogRollout(loadBrdCatalog(), proposal.profiles as CatalogProfileProposal[], () => ({ context, configuration: config, registry }))).toThrow('rollout.unresolved');
-  });
-});
-describe('unapplied stored rollout preparation', () => {
-  it('covers every source cell, profile and source public price without claiming publication', () => {
-    const catalog = loadBrdCatalog();
-    expect(proposal.profiles).toHaveLength(catalog.profiles.length);
-    for (const source of catalog.profiles) {
-      const profile = proposal.profiles.find(value => value.reference === source.reference)!;
-      expect(profile.cells.map(cell => [cell.row, cell.label, cell.sourceText])).toEqual(source.cells.map(cell => [cell.row, cell.label, cell.text]));
-      expect(profile.unresolved.length).toBeGreaterThan(0);
-      expect(profile.bundle.draft.plan.code).toMatch(/^pln_[a-f0-9]{32}$/);
-      if (source.price.kind === 'fixed' && source.price.intervalUnit) expect(profile.bundle.draft.prices[0].amountMinor).toBe(source.price.amountMinor);
-      else expect(profile.bundle.draft.prices).toEqual([]);
-    }
-    expect(new Set(proposal.profiles.map(value => value.bundle.draft.plan.id)).size).toBe(catalog.profiles.length);
-    expect(proposal.status).toBe('prepared_not_applied');
-  });
-  it('preserves actual Hybrid UUID and immutable existing customer terms', () => {
-    const hybrid = baseline.plans.find(plan => plan.code === 'hybrid')!;
-    expect(validateCatalogTransition(proposal.transition, hybrid.id)).toEqual(proposal.transition);
-    expect(() => validateCatalogTransition({ ...proposal.transition, retireLegacy: true }, hybrid.id)).toThrow();
-    expect(() => validateCatalogTransition({ ...proposal.transition, preservePurchasedSnapshots: false }, hybrid.id)).toThrow();
-    expect(() => validateCatalogTransition(proposal.transition, plan.id)).toThrow('preserved');
-  });
   it('prepares six explicit assessment categories while denying free-plan assessment capacity', () => {
     for (const profile of proposal.profiles.filter(value => value.bundle.draft.features.some(feature => feature.key === 'assessment_attempts'))) {
       const bindings: readonly { actionKey: string; assessmentCategory?: string; paymentRequired?: boolean }[] = profile.proposedOwnerConfiguration.subscription_actions.bindings;
@@ -211,11 +184,11 @@ describe('canonical inactive catalog installation', () => {
       plan: { id: saved.bundle.draft.plan.id, plan_code: saved.bundle.draft.plan.code, product_id: proposal.productId,
         name: saved.bundle.draft.name, business_type: 'synthetic_configured_business', applicable_entities: saved.bundle.draft.audiences,
         pricing_matrix: {}, base_features: [], entity_config: owners.get(saved.reference)!.configuration, display_order: index, is_active: false as const } }));
-    const hybridPlanId = '70000000-0000-4000-8000-000000000001';
+    const retainedPlanId = '70000000-0000-4000-8000-000000000001';
     const request = { schemaVersion: 1, operationId: '70000000-0000-4000-8000-000000000002', productId: proposal.productId,
-      hybridPlanId, approvalReference: 'Synthetic exact canonical installation approval', entries };
-    const snapshot = { productId: proposal.productId, hybridPlanId,
-      plans: [{ id: hybridPlanId, product_id: proposal.productId, plan_code: 'synthetic_retained_code', is_active: true }] as Record<string, unknown>[],
+      approvalReference: 'Synthetic exact canonical installation approval', entries };
+    const snapshot = { productId: proposal.productId,
+      plans: [{ id: retainedPlanId, product_id: proposal.productId, plan_code: 'synthetic_retained_code', is_active: true }] as Record<string, unknown>[],
       purchasedPlanIds: new Set<string>(), publishedPlanIds: new Set<string>() };
     const actor = '70000000-0000-4000-8000-000000000003';
     const owner = (reference: string) => owners.get(reference)!;
@@ -225,7 +198,7 @@ describe('canonical inactive catalog installation', () => {
     const f = installation(), before = JSON.stringify({ request: f.request, snapshot: f.snapshot });
     const result = prepareCatalogInstallation(f.request, f.catalog, proposal.profiles as CatalogProfileProposal[], f.owner, f.snapshot, f.actor);
     expect(result.entries).toHaveLength(f.catalog.profiles.length);
-    expect(result.entries.every(entry => entry.plan.is_active === false && entry.plan.id !== result.hybridPlanId)).toBe(true);
+    expect(result.entries.every(entry => entry.plan.is_active === false)).toBe(true);
     expect(result.actorId).toBe(f.actor);
     expect(JSON.stringify({ request: f.request, snapshot: f.snapshot })).toBe(before);
     expect(result).not.toHaveProperty('publishedRevisionId');
@@ -246,7 +219,7 @@ describe('canonical inactive catalog installation', () => {
       if (mode === 'published') f.snapshot.publishedPlanIds.add(first.plan.id);
       if (mode === 'existing') f.snapshot.plans.push({ ...first.plan });
       if (mode === 'active') first.plan.is_active = true as false;
-      if (mode === 'hybrid') first.plan.id = f.snapshot.hybridPlanId;
+      if (mode === 'hybrid') first.plan.id = '70000000-0000-4000-8000-000000000099';
       expect(() => prepareCatalogInstallation(f.request, f.catalog, proposal.profiles as CatalogProfileProposal[], f.owner, f.snapshot, f.actor)).toThrow();
     }
   });
@@ -256,7 +229,7 @@ describe('canonical inactive catalog installation', () => {
       let request: unknown = f.request;
       if (mode === 'missing') f.request.entries.pop();
       if (mode === 'duplicate') f.request.entries[1].plan.plan_code = f.request.entries[0].plan.plan_code;
-      if (mode === 'foreign') f.request.entries[0].plan.product_id = f.snapshot.hybridPlanId;
+      if (mode === 'foreign') f.request.entries[0].plan.product_id = '70000000-0000-4000-8000-000000000099';
       if (mode === 'actor') request = { ...f.request, actorId: f.actor };
       if (mode === 'configuration') f.request.entries[0].plan.entity_config = { ...f.request.entries[0].plan.entity_config,
         subscription_commerce: { ...f.request.entries[0].plan.entity_config.subscription_commerce, quoteValidityMs: 999 } };
@@ -283,7 +256,7 @@ describe('canonical inactive catalog installation', () => {
     const rpc = vi.fn().mockResolvedValue(expected);
     expect(await installCanonicalCatalog({ rpc }, command)).toEqual(expected);
     expect(rpc).toHaveBeenCalledExactlyOnceWith('install_subscription_catalog_candidates', { p_command: command });
-    for (const bad of [{ ...expected, actorId: command.hybridPlanId }, { ...expected, planIds: [] },
+    for (const bad of [{ ...expected, actorId: '70000000-0000-4000-8000-000000000099' }, { ...expected, planIds: [] },
       { ...expected, command: { ...command, approvalReference: 'different' } }]) {
       rpc.mockResolvedValueOnce(bad);
       await expect(installCanonicalCatalog({ rpc }, command)).rejects.toThrow('acknowledgement');

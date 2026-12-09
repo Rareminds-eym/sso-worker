@@ -304,36 +304,6 @@ export function compileCatalogProfile(source: BrdCatalogProfile, proposal: Catal
   return bundle;
 }
 
-export function compileCatalogRollout(catalog: BrdCatalog, proposals: readonly CatalogProfileProposal[],
-  owner: (reference: string) => { context: PlanAuthoringContext; configuration: Record<string, unknown>; registry: CreditPolicyRegistry }) {
-  if (proposals.length !== catalog.profiles.length || new Set(proposals.map(value => value.reference)).size !== proposals.length) invalid('rollout.profiles', 'exact complete unique profile set required');
-  const bundles = catalog.profiles.map(source => {
-    const proposal = proposals.find(value => value.reference === source.reference);
-    if (!proposal) invalid('rollout.profiles', 'source profile missing');
-    const snapshot = owner(source.reference);
-    const bundle = compileCatalogProfile(source, proposal, snapshot.context, snapshot.configuration, snapshot.registry);
-    if (bundle.draft.prices.some(price => price.currency !== catalog.currency.code || price.minorUnit !== catalog.currency.minorUnit)) invalid('rollout.currency', 'source currency differs');
-    return bundle;
-  });
-  if (new Set(bundles.map(value => value.draft.plan.id)).size !== bundles.length
-    || new Set(bundles.map(value => value.draft.plan.code)).size !== bundles.length) invalid('rollout.identities', 'canonical identities must be unique');
-  return Object.freeze(bundles);
-}
-
-/** Existing customers retain purchase snapshots; transition is never a name-derived rewrite. */
-export function validateCatalogTransition(value: unknown, existingHybridId: string) {
-  const input = record(value, 'transition', ['hybridPlanId', 'preservePurchasedSnapshots', 'preserveHistory', 'existingCustomers', 'newCustomers', 'retireLegacy', 'effectiveAt']);
-  const hybridPlanId = uuid(input.hybridPlanId, 'transition.hybridPlanId');
-  if (hybridPlanId !== uuid(existingHybridId, 'transition.existingHybridId')) invalid('transition.hybridPlanId', 'existing Hybrid identity must be preserved');
-  if (input.preservePurchasedSnapshots !== true || input.preserveHistory !== true || input.existingCustomers !== 'retain_original_terms'
-    || input.newCustomers !== 'explicit_published_revision_only' || input.retireLegacy !== false || input.effectiveAt !== null) invalid('transition', 'preparation cannot migrate, retire or rewrite customer history');
-  return Object.freeze({
-    hybridPlanId, preservePurchasedSnapshots: true as const, preserveHistory: true as const,
-    existingCustomers: 'retain_original_terms' as const, newCustomers: 'explicit_published_revision_only' as const,
-    retireLegacy: false as const, effectiveAt: null
-  });
-}
-
 export interface CanonicalCatalogPlan {
   id: string;
   plan_code: string;
@@ -352,13 +322,11 @@ export interface CatalogInstallationCommand {
   operationId: string;
   actorId: string;
   productId: string;
-  hybridPlanId: string;
   approvalReference: string;
   entries: readonly { reference: string; expected: Record<string, unknown> | null; plan: CanonicalCatalogPlan }[];
 }
 export interface CatalogInstallationSnapshot {
   productId: string;
-  hybridPlanId: string;
   /** Complete rows read by the owning service, including timestamp/unknown columns. */
   plans: readonly Record<string, unknown>[];
   purchasedPlanIds: ReadonlySet<string>;
@@ -375,16 +343,15 @@ function exactJson(value: unknown): string {
   return invalid('catalogInstallation', 'exact JSON values required');
 }
 function installationCommand(value: unknown): CatalogInstallationCommand {
-  const input = record(value, 'catalogInstallation', ['schemaVersion', 'operationId', 'actorId', 'productId', 'hybridPlanId', 'approvalReference', 'entries']);
+  const input = record(value, 'catalogInstallation', ['schemaVersion', 'operationId', 'actorId', 'productId', 'approvalReference', 'entries']);
   if (input.schemaVersion !== 1) invalid('catalogInstallation', 'unsupported schema version');
   const productId = uuid(input.productId, 'catalogInstallation.productId');
-  const hybridPlanId = uuid(input.hybridPlanId, 'catalogInstallation.hybridPlanId');
   const entries = array(input.entries, 'catalogInstallation.entries').map(value => {
     const entry = record(value, 'catalogInstallation.entry', ['reference', 'expected', 'plan']);
     const row = record(entry.plan, 'catalogInstallation.plan', ['id', 'plan_code', 'product_id', 'name', 'business_type',
       'applicable_entities', 'pricing_matrix', 'base_features', 'entity_config', 'display_order', 'is_active']);
     const identity = validatePlanIdentity({ id: row.id, code: row.plan_code, productId: row.product_id });
-    if (identity.productId !== productId || identity.id === hybridPlanId || row.is_active !== false) invalid('catalogInstallation.plan', 'same product inactive non-Hybrid candidates required');
+    if (identity.productId !== productId || row.is_active !== false) invalid('catalogInstallation.plan', 'same product inactive candidates required');
     const audiences = array(row.applicable_entities, 'catalogInstallation.audiences').map(value => text(value, 'catalogInstallation.audience'));
     if (!audiences.length || new Set(audiences).size !== audiences.length) invalid('catalogInstallation.audiences', 'unique explicit audiences required');
     const object = (value: unknown, path: string) => {
@@ -411,7 +378,7 @@ function installationCommand(value: unknown): CatalogInstallationCommand {
   if (!entries.length) invalid('catalogInstallation.entries', 'explicit installation entries required');
   return {
     schemaVersion: 1, operationId: uuid(input.operationId, 'catalogInstallation.operationId'),
-    actorId: uuid(input.actorId, 'catalogInstallation.actorId'), productId, hybridPlanId,
+    actorId: uuid(input.actorId, 'catalogInstallation.actorId'), productId,
     approvalReference: text(input.approvalReference, 'catalogInstallation.approvalReference'), entries
   };
 }
@@ -420,10 +387,9 @@ function installationCommand(value: unknown): CatalogInstallationCommand {
  * staging and projection/publication owners remain separate subsequent steps. */
 export function prepareCatalogInstallation(value: unknown, catalog: BrdCatalog, proposals: readonly CatalogProfileProposal[],
   owner: (reference: string) => CatalogContractOwner, snapshot: CatalogInstallationSnapshot, actorId: string): CatalogInstallationCommand {
-  const input = record(value, 'catalogInstallation.request', ['schemaVersion', 'operationId', 'productId', 'hybridPlanId', 'approvalReference', 'entries']);
+  const input = record(value, 'catalogInstallation.request', ['schemaVersion', 'operationId', 'productId', 'approvalReference', 'entries']);
   const command = installationCommand({ ...input, actorId });
-  if (command.productId !== snapshot.productId || command.hybridPlanId !== snapshot.hybridPlanId
-    || snapshot.plans.filter(row => row.id === snapshot.hybridPlanId && row.product_id === snapshot.productId).length !== 1) invalid('catalogInstallation.scope', 'trusted retained Hybrid/product baseline required');
+  if (command.productId !== snapshot.productId) invalid('catalogInstallation.scope', 'trusted product baseline required');
   if (command.entries.length !== catalog.profiles.length || proposals.length !== catalog.profiles.length
     || new Set(proposals.map(proposal => proposal.reference)).size !== catalog.profiles.length) invalid('catalogInstallation.profiles', 'exact complete source profile set required');
   for (const source of catalog.profiles) {

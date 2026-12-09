@@ -13,6 +13,7 @@ import { validateCreditAuthoringContext } from './credit-authoring-context';
 import { array, choice, integer, invalid, record, text, uuid, databaseUuid } from './validation';
 import { readRefundCancellation, readSubscriptionCommerceFreeze, readSettledRetake, executeSubscriptionCommerce as executeCommerce } from './commerce-persistence';
 import { parseCommerceRequest } from './commerce';
+import { evidenceRows } from './operations-read';
 import { prepareIncludedCreditRefresh } from './credit-occurrences';
 
 export class SubscriptionExecutionDenied extends Error {}
@@ -110,7 +111,20 @@ export async function readSubscriptionActor(env: Env, token: unknown) {
 /** Internal trusted application transport. Product and feature inventory come from the app owner. */
 export async function readSubscriptionExecution(env: Env, token: unknown, subscriptionId: unknown, productId: unknown,
   operation: string = 'read') {
-  const owner = await readSubscriptionActor(env, token), id = uuid(subscriptionId, 'subscription.id'), product = uuid(productId, 'product.id');
+  const owner = await readSubscriptionActor(env, token);
+  return readSubscriptionExecutionForOwner(owner, subscriptionId, productId, operation);
+}
+
+/**
+ * Same owner read with the actor already resolved for this request. Discovery
+ * lists many subscriptions for one actor; resolving the actor (token verify +
+ * live claims) once per list instead of once per row is the entire point —
+ * per-row authorization against the shared actor is unchanged.
+ */
+export async function readSubscriptionExecutionForOwner(
+  owner: Awaited<ReturnType<typeof readSubscriptionActor>>, subscriptionId: unknown, productId: unknown,
+  operation: string = 'read') {
+  const id = uuid(subscriptionId, 'subscription.id'), product = uuid(productId, 'product.id');
   const rows = await owner.database.query<Record<string, unknown>>(
     `subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,metadata&id=eq.${id}&limit=2`, undefined, 'json-array');
   if (rows.length !== 1 || rows[0].id !== id || rows[0].product_id !== product) throw new SubscriptionExecutionDenied();
@@ -133,7 +147,10 @@ export async function readSubscriptionExecution(env: Env, token: unknown, subscr
   const execution = record(snapshot.configuration.subscription_execution, 'execution', ['schemaVersion', 'operationRoles', 'recipientRoles', 'consumptionTariffs']);
   if (execution.schemaVersion !== 1) invalid('execution.schemaVersion', 'unsupported schema version');
   const operationRoles = object(execution.operationRoles, 'execution.operationRoles');
-  const allowed = array(operationRoles[operation], 'execution.operationRoles.operation').map(v => text(v, 'execution.role'));
+  // Catalogs published before reactivate was a configured operation imply it from
+  // cancel: whoever may cancel a subscription may also reactivate it in-period.
+  const roleSource = operationRoles[operation] ?? (operation === 'reactivate' ? operationRoles.cancel : undefined);
+  const allowed = array(roleSource, 'execution.operationRoles.operation').map(v => text(v, 'execution.role'));
   const binding = record(object(row.metadata, 'subscription.metadata').subscription_execution, 'subscription.execution', ['audience', 'subscriptionEndsAt']);
   const audience = text(binding.audience, 'subscription.audience'), subscriptionEndsAt = binding.subscriptionEndsAt === null ? null : integer(binding.subscriptionEndsAt, 'subscription.endsAt', 1);
   if (!snapshot.context.audiences.includes(audience) || (state.periodEndsAt === null ? subscriptionEndsAt !== null : subscriptionEndsAt === null || subscriptionEndsAt < state.periodEndsAt)) throw new Error('Subscription commercial binding differs');
@@ -196,8 +213,7 @@ export async function prepareSubscriptionRetakeSettlement(env: Env, token: unkno
   const settlement = record(await readSettledRetake(context.database, settlementId, context.state.id, context.productId, context.subject, referenceId),
     'retake.settlement', ['id', 'quoteId', 'subscriptionId', 'productId', 'subject', 'purpose', 'referenceId', 'providerPaymentId', 'amountMinor', 'currency', 'settledAt']);
   const quoteId = uuid(settlement.quoteId, 'retake.quoteId');
-  const rows = await context.database.query<Record<string, unknown>>(
-    `subscription_commerce_quotes?select=quote&id=eq.${quoteId}&limit=2`, undefined, 'json-array');
+  const rows = await evidenceRows(context.database, 'subscription_commerce_quotes', `command->>id=eq.${quoteId}&limit=2`);
   if (rows.length !== 1) throw new Error('Retake purchase provenance unavailable');
   const quote = object(rows[0].quote, 'retake.quote');
   if (quote.id !== quoteId || quote.actorId !== context.actorId || quote.subscriptionId !== context.state.id
@@ -239,10 +255,9 @@ async function recipientFor(context: Awaited<ReturnType<typeof readSubscriptionE
 async function historicalCreditContext(context: Awaited<ReturnType<typeof readSubscriptionExecution>>, revisionId: unknown) {
   const revision = uuid(revisionId, 'history.revisionId');
   if (revision === context.state.revisionId) return context;
-  const operations = await context.database.query<Record<string, unknown>>(
-    'subscription_lifecycle_operations?select=kind,receipt'
-    + `&subscription_id=eq.${context.state.id}`
-    + `&or=(receipt->state->>revisionId.eq.${revision},receipt->decision->next->>revisionId.eq.${revision})&limit=1`, undefined, 'json-array');
+  const operations = await evidenceRows(context.database, 'subscription_lifecycle_operations',
+    `command->>subscription_id=eq.${context.state.id}`
+    + `&or=(command->receipt->state->>revisionId.eq.${revision},command->receipt->decision->next->>revisionId.eq.${revision})&limit=1`);
   if (!Array.isArray(operations) || operations.length !== 1) throw new SubscriptionExecutionDenied();
   const row = record(operations[0], 'history.operation', ['kind', 'receipt']);
   const receipt = object(row.receipt, 'history.receipt');
@@ -419,8 +434,9 @@ export async function executeSubscriptionLifecycle(env: Env, token: unknown, pro
     if (canonical.productId !== context.productId || canonical.id !== rows[0].plan_id) throw new Error('Published target product differs');
     publishedRevisions.set(id, { planId: uuid(rows[0].plan_id, 'lifecycle.target.plan'), revisionId: id, productId: context.productId });
   }
-  // No invoice/approval owner exists for this path. Empty approval authority
-  // deliberately rejects approval-required operations, never fabricates approval.
+  // No approval owner exists for this path (WS6: approval branches removed).
+  // Suspend/reactivate proceed without approval evidence; the empty map means
+  // a fabricated approvalId can never resolve to anything.
   // Paid evidence above must already exist in the completed payment owner's records.
   const domain = {
     now, actorId: context.actorId, subject: context.subject, allowedOperations: new Set([operation]),

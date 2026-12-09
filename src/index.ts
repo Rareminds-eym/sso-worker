@@ -38,23 +38,24 @@ import {
   subscriptionActionContext,
   SubscriptionExecutionDenied
 } from "./lib/subscriptions";
+import { hasServiceFeatureEntitlement, getServiceNumericLimit, getServiceSubscriptionOrg, getServiceSubscriptionCapacity, getServiceUserSubscription } from './lib/subscriptions/service-entitlement';
 import { AuthoringForbidden, registerSubscriptionCommerceEntryContract } from './lib/subscriptions/authoring';
-import { adoptHybridCatalogOffer, installSubscriptionCatalog, makeSubscriptionCatalogAvailable, retireLegacySubscriptionCatalog } from './lib/subscriptions/catalog-administration';
+import { installSubscriptionCatalog, makeSubscriptionCatalogAvailable, retireLegacySubscriptionCatalog } from './lib/subscriptions/catalog-administration';
 import { parseCommerceRequest } from './lib/subscriptions/commerce';
 import { CommerceRejection } from './lib/subscriptions/commerce-persistence';
-import { listPublishedCatalogForAdministration } from './lib/subscriptions/consumers';
+import { listPublishedCatalogForAdministration, readPendingCommerceCheckout } from './lib/subscriptions/consumers';
 import { publishCommittedSubscription, readPlanSyncInventory } from "./lib/subscriptions/projection-sync";
 import { CatalogValidationError } from './lib/subscriptions/validation';
 import { publishSyncEvent } from "./lib/sync-queue";
 import { handleQueueBatch } from "./queue/queue-router";
 import { performQueueBulkFacultyUpload, performQueueBulkLearnerUpload, performQueueBulkTeacherUpload } from "./routes/bulk-upload";
+import { performCreateLearnerUser } from "./routes/learner-admission";
 import {
   performCreateHybridOrganization,
   performCreateHybridSubscription,
   performListOrganizationsWithSubscriptions,
   performUpdateHybridSubscription,
 } from "./routes/hybrid-subscription";
-import { performCreateLearnerUser } from "./routes/learner-admission";
 import { checkLearnerSeatAvailability, type SeatAvailability } from "./lib/seat-limit";
 import { performAssignMembershipRole, performCreateMember, performCreateMembership, performUpdateMembershipStatus } from "./routes/membership";
 import { performCreateOrganization, performUpdateOrganization, performUpdateOrganizationDetails } from "./routes/organization";
@@ -377,80 +378,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     });
 
     return subscription as Record<string, unknown>;
-  }
-
-  /**
-   * Admin-provisioned Hybrid subscription activation.
-   *
-   * Hybrid is a "contact sales" catalog plan — self-serve checkout always
-   * rejects it. This method is the deliberate bypass for an internal admin
-   * who has already negotiated terms out-of-band. Callable only via the
-   * SSO_SERVICE binding; the caller (sp-dash's admin API route) must verify
-   * the requester holds an admin role before invoking this.
-   */
-  async createHybridSubscription(data: {
-    organization_id: string;
-    plan_amount: number;
-    seat_count: number;
-    billing_cycle?: string;
-    features?: unknown[];
-    notes?: string;
-    admin_user_id: string;
-  }): Promise<Record<string, unknown>> {
-    return performCreateHybridSubscription(this.env, this.ctx, data);
-  }
-
-  /**
-   * Admin-provisioned update of an existing active/pending Hybrid subscription's
-   * commercial terms (price, seats, billing cycle, features, notes). Used when
-   * the admin edits negotiated terms for an org already on the Hybrid plan.
-   */
-  async updateHybridSubscription(data: {
-    organization_id: string;
-    plan_amount: number;
-    seat_count: number;
-    billing_cycle?: string;
-    features?: unknown[];
-    notes?: string;
-    admin_user_id: string;
-  }): Promise<Record<string, unknown>> {
-    return performUpdateHybridSubscription(this.env, this.ctx, data);
-  }
-
-  /**
-   * Admin-provisioned creation of a brand-new organization + owner user +
-   * Hybrid subscription, in one flow. See performCreateHybridOrganization
-   * for the full rollback/partial-failure story.
-   */
-  async createHybridOrganization(data: {
-    org_name: string;
-    org_type: "school" | "college" | "university";
-    owner_email: string;
-    owner_password: string;
-    owner_name?: string;
-    owner_phone?: string;
-    plan_amount: number;
-    seat_count: number;
-    billing_cycle?: string;
-    features?: unknown[];
-    notes?: string;
-    admin_user_id: string;
-  }): Promise<Record<string, unknown>> {
-    return performCreateHybridOrganization(this.env, this.ctx, data);
-  }
-
-  /**
-   * List organizations with their most recent subscription (any plan), for
-   * the sp-dash admin "Activate Hybrid Plan" org table.
-   */
-  async listOrganizationsWithSubscriptions(params: {
-    search?: string;
-    plan_code?: string;
-    status?: string;
-    page?: number;
-    limit?: number;
-  }): Promise<Record<string, unknown>> {
-    return performListOrganizationsWithSubscriptions(this.env, params);
   }
 
   /**
@@ -970,9 +897,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     }
     return result;
   }
-  async adoptHybridCatalogOffer(accessToken: string, productId: string, request: unknown, featureDefinitions: unknown) {
-    return adoptHybridCatalogOffer(this.env, accessToken, productId, request, featureDefinitions);
-  }
   async retireLegacySubscriptionCatalog(accessToken: string, productId: string, request: unknown) {
     const result = await retireLegacySubscriptionCatalog(this.env, accessToken, productId, request);
     if (result.kind === 'retired') for (const id of result.receipt.retiredPlanIds) {
@@ -1011,17 +935,64 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     return { roles: (roles || []) as { id: string; name: string; description: string | null }[] };
   }
 
+  async createHybridSubscription(data: {
+    organization_id: string;
+    plan_amount: number;
+    seat_count: number;
+    billing_cycle?: string;
+    features?: unknown[];
+    notes?: string;
+    admin_user_id: string;
+  }): Promise<Record<string, unknown>> {
+    return performCreateHybridSubscription(this.env, this.ctx, data);
+  }
+
+  async updateHybridSubscription(data: {
+    organization_id: string;
+    plan_amount: number;
+    seat_count: number;
+    billing_cycle?: string;
+    features?: unknown[];
+    notes?: string;
+    admin_user_id: string;
+  }): Promise<Record<string, unknown>> {
+    return performUpdateHybridSubscription(this.env, this.ctx, data);
+  }
+
+  async createHybridOrganization(data: {
+    org_name: string;
+    org_type: "school" | "college" | "university";
+    owner_email: string;
+    owner_password: string;
+    owner_name?: string;
+    owner_phone?: string;
+    plan_amount: number;
+    seat_count: number;
+    billing_cycle?: string;
+    features?: unknown[];
+    notes?: string;
+    admin_user_id: string;
+  }): Promise<Record<string, unknown>> {
+    return performCreateHybridOrganization(this.env, this.ctx, data);
+  }
+
+  async listOrganizationsWithSubscriptions(params: {
+    search?: string;
+    plan_code?: string;
+    status?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    return performListOrganizationsWithSubscriptions(this.env, params);
+  }
+
   /**
    * List the canonical admin-dashboard feature key catalog (single source
-   * of truth for what a Hybrid-plan admin can grant a org — see
-   * `sanitizeHybridFeatures` in `routes/hybrid-subscription.ts`).
+   * of truth for the admin feature keys skillpassport previously mirrored
+   * into its read-only `feature_keys_cache` shadow).
    *
-   * Mirrors {@link syncPlans}/{@link listRoles}: read-only pull of
-   * `public.feature_keys`, used by skillpassport to keep its own read-only
-   * `feature_keys_cache` shadow in sync (mirrors the existing
-   * `plans_cache`/`syncPlanCache` pattern in `functions/lib/sync-shadow.ts`).
    * Returns the full catalog across all products/roles; the caller
-   * filters by product/role as needed, same as `syncPlans` does today.
+   * filters by product/role as needed, same as `syncPlans` does.
    *
    * @returns `{ featureKeys }` — each row's key, role, nav metadata, and order.
    */
@@ -1059,12 +1030,47 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
         .catch(() => console.error('[SUBSCRIPTION_SYNC] Committed lifecycle projection unavailable')));
       return receipt;
     }
-    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+    catch (error) {
+      if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const };
+      if (error instanceof CommerceRejection) return { kind: 'rejected' as const, reason: error.code };
+      throw error;
+    }
   }
 
   async listSubscriptionExecutions(accessToken: string, productId: string, cursor: string | null) {
     try { return await listSubscriptionExecutions(this.env, accessToken, productId, cursor); }
     catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  /** Server-side pending-checkout recovery for the signed actor (replaces browser-storage journals). */
+  async getPendingCommerceCheckout(accessToken: string, productId: string) {
+    try { return await readPendingCommerceCheckout(this.env, accessToken, productId); }
+    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  /** Backend-only entitlement check for cron/batch callers without a user token. Binding-only (named entrypoint), fail-closed. */
+  async getServiceFeatureEntitlement(userId: string, productId: string, featureKey: string, acceptedValues?: readonly string[] | null) {
+    return hasServiceFeatureEntitlement(this.env, userId, productId, featureKey, acceptedValues);
+  }
+
+  /** Backend-only numeric-limit resolution for quota gates without a user token. Null = no granting subscription (fail-closed at callers). */
+  async getServiceNumericLimit(userId: string, productId: string, featureKey: string) {
+    return getServiceNumericLimit(this.env, userId, productId, featureKey);
+  }
+
+  /** Backend-only subscription→organization + seat capacity resolution for seat/license flows. */
+  async getServiceSubscriptionOrg(subscriptionId: string) {
+    return getServiceSubscriptionOrg(this.env, subscriptionId);
+  }
+
+  /** Backend-only full contracted-capacity snapshot for one subscription (SP seat enforcement source). */
+  async getServiceSubscriptionCapacity(subscriptionId: string) {
+    return getServiceSubscriptionCapacity(this.env, subscriptionId);
+  }
+
+  /** Backend-only newest active/pending subscription display row for a user. */
+  async getServiceUserSubscription(userId: string, productId: string) {
+    return getServiceUserSubscription(this.env, userId, productId);
   }
 
   /** Private dashboard transport: the same published terms customers see, across audiences, for a live super_admin. */

@@ -1,6 +1,20 @@
 import type { LifecycleState } from './lifecycle';
+import { CatalogPersistenceError } from './repository';
+import { loadTaxPolicy } from './tax-policy';
 import type { PriceOption } from './types';
 import { choice, integer, invalid, record, text, uuid } from './validation';
+
+/** Gross-up an exclusive-tax minor amount at the configured GST rate. */
+export function withExclusiveTaxMinor(amountMinor: number, rateBasisPoints: number): number {
+  return Math.round(amountMinor * (10000 + rateBasisPoints) / 10000);
+}
+
+/** Remaining-value credit for a mid-period upgrade, floored once at the minor unit. */
+export function proratedUpgradeCreditMinor(previousAmountMinor: number, periodStartsAt: number, periodEndsAt: number | null, now: number): number {
+  if (periodEndsAt === null || periodEndsAt <= periodStartsAt || previousAmountMinor <= 0) return 0;
+  const remaining = Math.min(periodEndsAt - periodStartsAt, Math.max(0, periodEndsAt - now));
+  return Number(BigInt(Math.trunc(previousAmountMinor)) * BigInt(Math.trunc(remaining)) / BigInt(Math.trunc(periodEndsAt - periodStartsAt)));
+}
 
 const MILLISECONDS_PER_SECOND = 1000;
 /**
@@ -38,8 +52,13 @@ export interface CommerceActor { actorId: string; subject: CommerceSubject; audi
 /** Stable codes for deterministic commerce rejections. The SkillPassport Pages
  * contract and browser client mirror this list; retrying never changes the outcome. */
 export const COMMERCE_REJECTION_REASONS = ['order_unavailable', 'operation_pending', 'existing_subscription',
-  'quote_expired', 'state_changed', 'reconciliation_required', 'checkout_released'] as const;
+  'quote_expired', 'state_changed', 'reconciliation_required', 'checkout_released', 'operation_conflict'] as const;
 export type CommerceRejectionReason = typeof COMMERCE_REJECTION_REASONS[number];
+
+/** Deterministic domain rejection: the same request can never succeed by retrying. */
+export class CommerceRejection extends CatalogPersistenceError {
+  constructor(readonly code: CommerceRejectionReason, message: string) { super(message); this.name = 'CommerceRejection'; }
+}
 
 /** The registered feature key is a domain identifier. Its quantity is retained
  * publication data; absent capacity denotes an offering without learner seats. */
@@ -118,7 +137,13 @@ export function createCommerceQuote(input: {
   const price = input.price;
   if (purpose !== 'retake' && (!price || !price.audiences.includes(input.audience) || price.quantityBasis !== 'subscription')) invalid('commerce.price', 'explicit audience subscription price required; negotiated/seat terms need their contract owner');
   if (purpose === 'retake' && price !== null) invalid('commerce.price', 'retake uses retained retake policy');
-  const amountMinor = integer(purpose === 'retake' ? policy.retake.amountMinor : price!.amountMinor, 'commerce.amountMinor', 1);
+  const exclusiveAmountMinor = integer(purpose === 'retake' ? policy.retake.amountMinor : price!.amountMinor, 'commerce.amountMinor', 1);
+  // Published prices are GST-exclusive (owner decision): the charged quote
+  // amount is the tax-inclusive total. Inclusive catalogs pass through.
+  const taxPolicy = loadTaxPolicy();
+  const amountMinor = taxPolicy.priceDisplay === 'exclusive'
+    ? integer(withExclusiveTaxMinor(exclusiveAmountMinor, taxPolicy.rateBasisPoints), 'commerce.amountMinor', 1)
+    : exclusiveAmountMinor;
   const periodStartsAt = purpose === 'purchase' || freeUpgrade ? now : purpose === 'renew' ? state!.trialEndsAt ?? integer(state!.periodEndsAt, 'commerce.periodEndsAt') : state!.periodStartsAt;
   const periodEndsAt = purpose === 'purchase' || purpose === 'renew' || freeUpgrade ? commercePeriodEnd(periodStartsAt, price!) : integer(state!.periodEndsAt, 'commerce.periodEndsAt');
   if (purpose === 'renew' && (now < periodStartsAt || revisionId !== (state!.scheduledChange?.revisionId ?? state!.revisionId))) invalid('commerce.renew', 'renewal boundary or scheduled revision differs');
@@ -136,7 +161,9 @@ export function createCommerceQuote(input: {
 
 export function verifyCommerceOrder(quote: CommerceQuote, value: CommerceOrder): CommerceOrder {
   if (!/^order_[A-Za-z0-9]+$/.test(value.id) || value.receipt !== quote.id || value.amount !== quote.amountMinor || value.currency !== quote.currency
-    || value.notes.subscription_quote_id !== quote.id || value.notes.subscription_id !== quote.subscriptionId) invalid('commerce.order', 'provider order differs from issued quote');
+    || value.notes.subscription_quote_id !== quote.id || value.notes.subscription_id !== quote.subscriptionId) {
+    throw new CommerceRejection('order_unavailable', 'provider order differs from issued quote');
+  }
   return value;
 }
 export function verifyCommercePayment(quote: CommerceQuote, order: CommerceOrder, payment: CommercePayment, settlementId: string, now: number, capture?: CommerceCapture): CommerceSettlement {
@@ -215,8 +242,13 @@ export function parseCommerceRequest(value: unknown): CommerceRequest {
 /** Explicit recovery reads the original provider-owned order; it never creates/captures a charge. */
 export function reconcileCommercePayment(quote: CommerceQuote, order: CommerceOrder, value: unknown): CommercePayment {
   const payments = commerceOrderPayments(quote, order, value);
-  if (payments.some(p => !['captured', 'failed'].includes(p.status) || p.status === 'failed' && p.captured || p.amount_refunded !== undefined && p.amount_refunded !== 0)) invalid('commerce.reconciliation', 'pending or refunded payment requires investigation');
+  if (payments.some(p => !['captured', 'failed'].includes(p.status) || p.status === 'failed' && p.captured || p.amount_refunded !== undefined && p.amount_refunded !== 0)) {
+    throw new CommerceRejection('reconciliation_required', 'pending or refunded payment requires investigation');
+  }
   const captured = payments.filter(p => p.status === 'captured' && p.captured === true);
+  if (captured.length > 1) {
+    throw new CommerceRejection('reconciliation_required', 'exactly one captured payment required');
+  }
   if (captured.length !== 1) invalid('commerce.reconciliation', 'exactly one captured payment required');
   return captured[0];
 }

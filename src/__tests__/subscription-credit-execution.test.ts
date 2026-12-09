@@ -168,9 +168,9 @@ describe('subscription execution owner authority', () => {
       ...(scenario === 'read_only' ? { periodEndsAt: now - 100 } : {}) }, policy: policy(), activatedAt: now - 1000 });
     if (scenario === 'refunded') io.refunded.mockResolvedValue(true);
     const original = io.query.getMockImplementation()!;
-    io.query.mockImplementation((path: string) => path.startsWith('subscription_lifecycle_operations?')
-      ? Promise.resolve(scenario === 'missing_operation' ? [] : [scenario === 'transition'
-        ? { kind: 'transition', receipt: { decision: { next: previous } } } : { kind: 'initialize', receipt: { state: previous } }])
+    io.query.mockImplementation((path: string) => path.startsWith('subscription_operations?')
+      ? Promise.resolve(scenario === 'missing_operation' ? [] : [{ command: scenario === 'transition'
+        ? { kind: 'transition', receipt: { decision: { next: previous } } } : { kind: 'initialize', receipt: { state: previous } } }])
       : path.startsWith('subscription_plan_publication_events?') && path.includes(`revision_id=eq.${historicalRevision}`)
         ? Promise.resolve(scenario === 'missing_publication' ? [] : [{ plan_id: plan, revision_id: historicalRevision, canonical_plan: historicalPlan }]) : original(path));
     const result = prepareSubscriptionCreditExecution(env, 'signed', product, { kind: 'history_pools', subscriptionId: subscription, revisionId: historicalRevision }, []);
@@ -202,7 +202,7 @@ describe('subscription execution owner authority', () => {
     io.retake.mockResolvedValue(settlement);
     if (scenario === 'owner_outage') io.retake.mockRejectedValue(new Error('Retake owner unavailable'));
     const originalQuery = io.query.getMockImplementation()!;
-    io.query.mockImplementation((path: string) => path.startsWith('subscription_commerce_quotes?') ? Promise.resolve([{ quote }]) : originalQuery(path));
+    io.query.mockImplementation((path: string) => path.startsWith('subscription_operations?') ? Promise.resolve([{ command: { id: plan, quote } }]) : originalQuery(path));
     const result = prepareSubscriptionRetakeSettlement(env, 'signed', product, { subscriptionId: subscription, settlementId: operationId, referenceId: ruleId });
     if (scenario === 'valid') {
       expect(await result).toEqual({ schemaVersion: 1, actorId: actor, subscriptionId: subscription, productId: product,

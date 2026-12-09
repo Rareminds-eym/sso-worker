@@ -61,7 +61,7 @@ beforeEach(() => {
     product_id: product, plan_id: plan, plan_revision_id: revision, status: 'active', auto_renew: true,
     metadata: { subscription_execution: { audience: 'school', subscriptionEndsAt: now + 2000 } },
     subscription_start_date: new Date(now - 1000).toISOString(), subscription_end_date: new Date(now + 1000).toISOString(),
-    cancelled_at: null, lifecycle_state: state(), lifecycle_policy: policy(), lifecycle_activated_at: new Date(now - 1000).toISOString()
+    cancelled_at: null, lifecycle_version: state().version, trial_ends_at: null, payment_failed_at: null, scheduled_change: null, downgraded_at: null, validity: null, lifecycle_policy: policy(), lifecycle_activated_at: new Date(now - 1000).toISOString()
   };
   listed = [row]; pointers = [{ plan_id: plan, revision_id: revision, plans: { id: plan, product_id: product, is_active: true } }];
   io.rpc.mockImplementation(async (name: string) => {
@@ -76,7 +76,7 @@ beforeEach(() => {
     if (path.startsWith('subscription_plan_publication_events?')) return [{ plan_id: plan, revision_id: revision, canonical_plan: event }];
     if (path.startsWith('subscription_plan_drafts?')) return [{ ...(path.includes('select=id,snapshot') ? { id: revision } : {}), snapshot: staged.draft, included_credits: staged.includedCredits, staged_by: actor, staged_at: new Date(now - 1000).toISOString() }];
     // No processed refund or pending refund freeze exists for this synthetic subscription.
-    if (path.startsWith('subscription_commerce_refunds?') || path.startsWith('subscription_commerce_refund_freezes?')) return [];
+    if (path.startsWith('subscription_operations?') && (path.includes('kind=eq.subscription_commerce_refunds') || path.includes('kind=eq.subscription_commerce_refund_freezes'))) return [];
     throw new Error('Unexpected isolated owner path: ' + path);
   });
 });
@@ -88,15 +88,26 @@ describe('subscription consumer discovery using production owner readers and iso
       schemaVersion: 1, actorId: actor, productId: product, items: [{
         id: subscription, planId: plan,
         productId: product, subject: state().subject, status: 'active', kind: 'initialized', revisionId: revision, version: 1,
-        lifecycleOperations: ['cancel']
+        lifecycleOperations: ['cancel', 'reactivate']
       }], nextCursor: subscription
     });
     expect(io.rpc).toHaveBeenCalledWith('get_jwt_claims', { p_user_id: actor, p_org_id: organization });
     expect(io.query.mock.calls.some(([path]) => path.includes(`product_id=eq.${product}`) && path.includes(`organization_id.eq.${organization}`)
       && path.includes(`user_id.eq.${actor}`) && path.includes('limit=50'))).toBe(true);
   });
+  it('resolves the signed actor once for a multi-row discovery page', async () => {
+    const secondId = 'b0000000-0000-4000-8000-000000000002';
+    const second = { ...row, id: secondId };
+    listed = [row, second];
+    const original = io.query.getMockImplementation()!;
+    io.query.mockImplementation(async (path: string) => path.startsWith('subscriptions?') && path.includes(`id=eq.${secondId}`) ? [second] : original(path));
+    io.token.mockClear();
+    const result = await listSubscriptionExecutions(env, 'verified-token', product);
+    expect(result.items).toHaveLength(2);
+    expect(io.token).toHaveBeenCalledTimes(1);
+  });
   it('reports uninitialized own subscriptions without loading or fabricating lifecycle terms', async () => {
-    row.lifecycle_state = null; row.plan_revision_id = null;
+    row.lifecycle_version = null; row.plan_revision_id = null;
     expect((await listSubscriptionExecutions(env, 'verified-token', product)).items[0]).toMatchObject({ kind: 'uninitialized', revisionId: null, version: null, lifecycleOperations: [] });
     expect(io.query.mock.calls.some(([path]) => path.startsWith('subscription_plan_publication_events?'))).toBe(false);
   });
@@ -128,7 +139,7 @@ describe('subscription consumer discovery using production owner readers and iso
     expect(await listSubscriptionExecutions(env, 'verified-token', product, subscription)).toMatchObject({ items: [], nextCursor: null });
   });
   it('rejects partial initialization and invalid cursor rather than defaulting them', async () => {
-    row.lifecycle_state = null;
+    row.lifecycle_version = null;
     await expect(listSubscriptionExecutions(env, 'verified-token', product)).rejects.toThrow('Incomplete');
     await expect(listSubscriptionExecutions(env, 'verified-token', product, 'bad')).rejects.toThrow();
   });
