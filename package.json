@@ -17,6 +17,8 @@
     "test": "vitest",
     "lint:database": "node scripts/checks/validate-database.mjs",
     "test:scripts": "node --test scripts/checks/validate-database.test.mjs",
+    "test:ai-wallet:sql": "node --test scripts/checks/generic-ai-wallet.test.mjs",
+    "test:ai-wallet:concurrency": "node scripts/checks/test-generic-ai-wallet-concurrency.mjs",
     "test:run": "vitest run",
     "test:zoho:sql": "node scripts/checks/test-zoho-approver-sql.mjs",
     "test:zoho:candidate:sql": "node scripts/checks/test-zoho-candidate-sql.mjs"

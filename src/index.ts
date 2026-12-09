@@ -1,4 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { aiCreditWallet, type ReserveAiCreditsInput, type RecordAiCreditInvocationInput } from '@/lib/ai-credits';
 import { signLteAccessToken } from "./lib/app-token";
 import { audit } from "./lib/audit";
 import {
@@ -1237,6 +1238,28 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
   async getCareerCredits(userId: string): Promise<CareerCreditBalance> {
     if (!userId) throw new Error("userId is required");
     return db(this.env).rpc<CareerCreditBalance>("get_career_credits", { p_user_id: userId });
+  }
+
+  // Generic AI wallet service-binding methods; no HTTP exposure. Product and
+  // feature authority must be verified by the calling platform/AI gateway.
+  async getAiCredits(userId: string, productId: string) {
+    return aiCreditWallet(this.env).get(userId, productId);
+  }
+
+  async reserveAiCredits(input: ReserveAiCreditsInput) {
+    return aiCreditWallet(this.env).reserve(input);
+  }
+
+  async getAiCreditOperation(userId: string, productId: string, operationId: string) {
+    return aiCreditWallet(this.env).operation(userId, productId, operationId);
+  }
+
+  async recordAiCreditInvocation(input: RecordAiCreditInvocationInput) {
+    return aiCreditWallet(this.env).record(input);
+  }
+
+  async finalizeAiCredits(input: { operationRecordId: string; noDispatch?: boolean }) {
+    return aiCreditWallet(this.env).finalize(input.operationRecordId, input.noDispatch);
   }
 
   async beginCareerOperation(input: {
