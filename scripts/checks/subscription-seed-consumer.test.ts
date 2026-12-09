@@ -45,9 +45,16 @@ try {
       };return query;
     }
   };
-  assert.deepEqual(await getNumericLimit(client as any,tenantId,'active_job_posts'),{limit:grant.value_numeric,enabled:grant.is_enabled});
+  // Gen2 quota reader: plan limits resolve through the SSO service binding; the
+  // mock binding reads the seeded grant from PGlite so seed drift still fails here.
+  const env={SSO_SERVICE:{getServiceNumericLimit:async(_userId:unknown,_productId:unknown,featureKey:string)=>{
+    const rows=(await db.query('SELECT pe.is_enabled,pe.value_numeric FROM plan_entitlements pe JOIN features f ON f.id=pe.feature_id WHERE pe.plan_id=$1 AND f.feature_key=$2 LIMIT 1',[free.planId,featureKey])).rows as any[];
+    const row=rows[0];
+    return row?{limit:row.value_numeric===null?null:Number(row.value_numeric),enabled:Boolean(row.is_enabled)}:null;
+  }}};
+  assert.deepEqual(await getNumericLimit(env as any,client as any,tenantId,tenantId,'active_job_posts'),{limit:grant.value_numeric,enabled:grant.is_enabled});
   await db.query('DELETE FROM plan_entitlements WHERE plan_id=$1 AND feature_id=(SELECT id FROM features WHERE feature_key=$2)',[free.planId,definition.feature_key]);
-  assert.equal(await getNumericLimit(client as any,tenantId,'active_job_posts'),null);
+  assert.equal(await getNumericLimit(env as any,client as any,tenantId,tenantId,'active_job_posts'),null);
   console.log('CONFIRMED: actual quota reader resolves seed-derived publication grants and rejects the missing-grant control');
   console.log('CONSUMER_PROBE_CONFIRMED');
 } finally {await db.close();}
