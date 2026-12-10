@@ -52,11 +52,18 @@ function readDiscoveryRows(database: DbClient, actor: { actorId: string; orgId: 
     + `&order=id.asc&limit=${PAGE_SIZE}` + (after ? `&id=gt.${after}` : ''), undefined, 'json-array');
 }
 
-/** Start the per-row reads for an initialized row. Validation happens later, in row order; nothing here throws. */
-function prefetchRow(database: DbClient, raw: unknown): SubscriptionPrefetch | undefined {
+// Rows whose reads run ahead of the row being checked: 4 reads each, so at most 8 in flight
+// (Workers keep 6 connections open per invocation and queue the rest against each request's timeout).
+const PREFETCH_AHEAD = 2;
+/**
+ * Start the per-row reads for an initialized row in the actor's scope. Rows are still validated
+ * later, in order; this only skips rows that the checks would reject anyway. Nothing here throws.
+ */
+function prefetchRow(database: DbClient, raw: unknown, product: string, actor: { actorId: string; orgId: string }): SubscriptionPrefetch | undefined {
   try {
     const row = raw as Record<string, unknown>;
-    if (row.lifecycle_version === null || row.lifecycle_version === undefined) return undefined;
+    if (row.lifecycle_version === null || row.lifecycle_version === undefined || row.product_id !== product
+      || (row.is_organization_subscription === true ? row.organization_id !== actor.orgId : row.user_id !== actor.actorId)) return undefined;
     const id = uuid(row.id, 'subscription.id');
     const revision = { planId: uuid(row.plan_id, 'subscription.planId'), revisionId: uuid(row.plan_revision_id, 'subscription.revisionId') };
     return {
@@ -71,8 +78,11 @@ export async function listSubscriptionExecutions(env: Env, token: unknown, produ
   const owner = await readSubscriptionActor(env, token), product = uuid(productId, 'product'), after = cursorValue(cursor);
   const rows = await readDiscoveryRows(owner.database, owner, product, after);
   if (!Array.isArray(rows) || rows.length > PAGE_SIZE) throw new Error('Subscription discovery exceeded response budget');
-  // Every initialized row's reads start now, together; rows are still checked one by one below.
-  const prefetched = rows.map(raw => prefetchRow(owner.database, raw));
+  // Each row's reads start up to PREFETCH_AHEAD rows before it is checked; rows are still checked one by one below.
+  const prefetched: (SubscriptionPrefetch | undefined)[] = [];
+  const prefetchThrough = (end: number) => {
+    while (prefetched.length < Math.min(end, rows.length)) prefetched.push(prefetchRow(owner.database, rows[prefetched.length], product, owner));
+  };
   const items: {
     id: string; planId: string; productId: string; subject: { kind: 'user' | 'organization'; id: string };
     status: typeof statuses[number]; kind: 'initialized' | 'uninitialized'; revisionId: string | null;
@@ -80,6 +90,7 @@ export async function listSubscriptionExecutions(env: Env, token: unknown, produ
   }[] = [];
   let last = after;
   for (const [index, raw] of rows.entries()) {
+    prefetchThrough(index + PREFETCH_AHEAD);
     const full = record(raw, 'subscription', subscriptionLifecycleColumns.split(','));
     const row = Object.fromEntries(discoveryKeys.map(key => [key, full[key]]));
     const id = uuid(row.id, 'subscription.id'), planId = uuid(row.plan_id, 'subscription.planId');

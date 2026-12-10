@@ -69,17 +69,7 @@ function storedBundle(value: unknown, id: string, registry: CreditPolicyRegistry
   return result;
 }
 
-/** One bounded read of exact immutable revisions captured by the publication page. */
-export async function readPlanRevisionBundles(
-  client: { query: (...args: Parameters<DbClient['query']>) => Promise<unknown[]> },
-  requests: readonly { revisionId: string; registry: CreditPolicyRegistry }[],
-): Promise<ReadonlyMap<string, StagedPlanRevisionBundle>> {
-  const expected = new Map(requests.map(item => [uuid(item.revisionId, 'revisionId'), item.registry]));
-  if (expected.size !== requests.length) throw new CatalogPersistenceError('Duplicate bundled revision request');
-  return planRevisionBundlesFrom(expected.size ? await readPlanRevisionBundleRows(client, [...expected.keys()]) : [], requests);
-}
-
-/** Fetch only: the drafts for these revision ids. Validate with `planRevisionBundlesFrom`. */
+/** One bounded read of exact immutable revisions captured by the publication page. Validate with `planRevisionBundlesFrom`. */
 export function readPlanRevisionBundleRows(client: { query: (...args: Parameters<DbClient['query']>) => Promise<unknown[]> },
   revisionIds: readonly string[]) {
   const ids = revisionIds.map(id => uuid(id, 'revisionId'));
@@ -87,7 +77,7 @@ export function readPlanRevisionBundleRows(client: { query: (...args: Parameters
     `subscription_plan_drafts?select=id,snapshot,included_credits,staged_by,staged_at&id=in.(${ids.join(',')})&limit=${ids.length + 1}`);
 }
 
-/** The checks of `readPlanRevisionBundles`, on rows fetched by `readPlanRevisionBundleRows`. */
+/** Checks the drafts fetched by `readPlanRevisionBundleRows` against the requested revisions. */
 export function planRevisionBundlesFrom(rows: unknown, requests: readonly { revisionId: string; registry: CreditPolicyRegistry }[]) {
   const expected = new Map(requests.map(item => [uuid(item.revisionId, 'revisionId'), item.registry]));
   if (expected.size !== requests.length) throw new CatalogPersistenceError('Duplicate bundled revision request');
