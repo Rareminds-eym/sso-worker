@@ -9,7 +9,7 @@ import {
 import { db, type DbClient } from "./db";
 import { generateRefreshToken, hashToken } from "./hash";
 import { signAccessToken } from "./jwt";
-import { resolveEffectiveRoles } from "./roles";
+import { resolveEffectivePermissions, resolveEffectiveRoles } from "./roles";
 
 /**
  * Shared refresh-token rotation module.
@@ -338,11 +338,7 @@ export async function mintAccessToken(
     }
 
     const products = claims?.products ?? [];
-    const effectiveRoles = resolveEffectiveRoles({
-        claims,
-        userMetadata: user.user_metadata,
-        fallbackRole: "learner",
-    });
+    const effectiveRoles = resolveEffectiveRoles({ claims });
 
     const token = await signAccessToken(
         {
@@ -351,6 +347,7 @@ export async function mintAccessToken(
             org_id: (orgId && orgId.length > 0) ? orgId : PLATFORM_ORG_ID,
             roles: effectiveRoles,
             products: products,
+            permissions: resolveEffectivePermissions({ claims }),
             membership_status: claims?.membership_status ?? "active",
             is_email_verified: user?.is_email_verified ?? false,
             user_metadata: user?.user_metadata ?? {},

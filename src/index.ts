@@ -17,7 +17,7 @@ import { generateRefreshToken, hashToken } from "./lib/hash";
 import { exportPemAsJwk, getPublicJWK, signAccessToken, verifyAccessToken } from "./lib/jwt";
 import { requireLteEntitlement } from "./lib/lte-entitlement";
 import { endpointRateLimit } from "./lib/rate-limit";
-import { resolveEffectiveRoles } from "./lib/roles";
+import { resolveEffectivePermissions, resolveEffectiveRoles } from "./lib/roles";
 import { mintAccessToken, rotateRefreshToken } from "./lib/session-rotation";
 import { getLteSubscriptionSnapshot } from "./lib/subscription-snapshot";
 import {
@@ -57,7 +57,14 @@ import {
   performUpdateHybridSubscription,
 } from "./routes/hybrid-subscription";
 import { checkLearnerSeatAvailability, type SeatAvailability } from "./lib/seat-limit";
-import { performAssignMembershipRole, performCreateMember, performCreateMembership, performUpdateMembershipStatus } from "./routes/membership";
+import { performAssignMembershipRole, performCreateMember, performCreateMembership, performRemoveMembershipRole, performUpdateMembershipStatus } from "./routes/membership";
+import {
+  performGetMemberPermissions,
+  performGrantMemberPermission,
+  performListOrgMembersWithPermissions,
+  performListPermissionCatalog,
+  performRevokeMemberPermission,
+} from "./routes/permissions";
 import { performCreateOrganization, performUpdateOrganization, performUpdateOrganizationDetails } from "./routes/organization";
 import {
   performHardDeleteOrganization,
@@ -935,6 +942,31 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
    *
    * @returns `{ roles }` — each role's `id`, `name`, and `description`.
    */
+  /** Delegable catalog entries the caller may grant (permission-based access, Phase C). Caller-verified. */
+  async listPermissionCatalog(accessToken: string, targetMembershipId?: string) {
+    return performListPermissionCatalog(this.env, accessToken, targetMembershipId);
+  }
+
+  /** A member's role defaults, grants (with stale flags), and effective set. Caller-verified. */
+  async getMemberPermissions(accessToken: string, membershipId: string) {
+    return performGetMemberPermissions(this.env, accessToken, membershipId);
+  }
+
+  /** Grant one delegable permission to a member. Caller-verified; see routes/permissions.ts rules. */
+  async grantMemberPermission(accessToken: string, membershipId: string, permissionKey: string) {
+    return performGrantMemberPermission(this.env, accessToken, membershipId, permissionKey);
+  }
+
+  /** Revoke a grant. Granter-only, or org owner. Caller-verified. */
+  async revokeMemberPermission(accessToken: string, membershipId: string, permissionKey: string) {
+    return performRevokeMemberPermission(this.env, accessToken, membershipId, permissionKey);
+  }
+
+  /** Org members with roles + effective permissions. Caller-verified. */
+  async listOrgMembersWithPermissions(accessToken: string, orgId: string, cursor?: string) {
+    return performListOrgMembersWithPermissions(this.env, accessToken, orgId, cursor);
+  }
+
   async listRoles(): Promise<{
     roles: { id: string; name: string; description: string | null }[];
   }> {
@@ -1490,6 +1522,13 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     return performAssignMembershipRole(this.env, data);
   }
 
+  async removeMembershipRole(data: {
+    membership_id: string;
+    role_id: string;
+  }): Promise<{ success: boolean }> {
+    return performRemoveMembershipRole(this.env, data);
+  }
+
   // ── Organization RPC Methods ──────────────────────────────────
 
   async createOrganization(data: {
@@ -1910,11 +1949,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
       p_org_id: session.org_id,
     });
 
-    const effectiveRoles = resolveEffectiveRoles({
-      claims,
-      userMetadata: user.user_metadata,
-      fallbackRole: "learner",
-    });
+    const effectiveRoles = resolveEffectiveRoles({ claims });
 
     return { valid: true, roles: effectiveRoles };
   }
@@ -1996,6 +2031,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
           org_id: (session.org_id && session.org_id.length > 0) ? session.org_id : PLATFORM_ORG_ID,
           roles: claims.roles,
           products: lteProducts,
+          permissions: claims.permissions ?? [],
           membership_status: claims.membership_status,
           is_email_verified: entitlement.user.is_email_verified,
           user_metadata: entitlement.user.user_metadata ?? {},
@@ -2187,6 +2223,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
         org_id: record.orgId,
         roles: claims.roles,
         products: lteProducts,
+        permissions: claims.permissions ?? [],
         membership_status: claims.membership_status,
         is_email_verified: entitlement.user.is_email_verified,
         user_metadata: entitlement.user.user_metadata ?? {},
@@ -2218,6 +2255,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
         org_id: record.orgId,
         roles: claims.roles,
         products: lteProducts,
+        permissions: claims.permissions ?? [],
         membership_status: claims.membership_status,
         is_email_verified: entitlement.user.is_email_verified,
         user_metadata: entitlement.user.user_metadata ?? {},
@@ -2358,6 +2396,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
         org_id: params.org_id,
         roles: claims.roles,
         products: claims.products,
+        permissions: claims.permissions ?? [],
         membership_status: claims.membership_status,
         is_email_verified: payload.is_email_verified,
         user_metadata: payload.user_metadata ?? {},

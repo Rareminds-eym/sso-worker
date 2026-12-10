@@ -229,3 +229,49 @@ export async function performAssignMembershipRole(
 
 	return { success: true };
 }
+
+export async function performRemoveMembershipRole(
+	env: Env,
+	data: {
+		membership_id: string;
+		role_id: string;
+	},
+): Promise<{ success: boolean }> {
+	if (!data.membership_id || !data.role_id) {
+		throw new Error("membership_id and role_id are required");
+	}
+	const database = db(env);
+	await database.remove("membership_roles", {
+		membership_id: `eq.${data.membership_id}`,
+		role_id: `eq.${data.role_id}`,
+	});
+
+	try {
+		const [membership, remaining] = await Promise.all([
+			database.queryOne<{ user_id: string; org_id: string }>(
+				`memberships?id=eq.${encodeURIComponent(data.membership_id)}&select=user_id,org_id`,
+			),
+			database.query<{ role_id: { name: string } }>(
+				`membership_roles?membership_id=eq.${encodeURIComponent(data.membership_id)}&select=role_id(name)`,
+			),
+		]);
+		if (membership && env.SYNC_QUEUE) {
+			await env.SYNC_QUEUE.send({
+				type: "membership.role_changed",
+				payload: {
+					user_id: membership.user_id,
+					organization_id: membership.org_id,
+					roles: remaining.map((r) => r.role_id?.name).filter(Boolean) as string[],
+				},
+				timestamp: new Date().toISOString(),
+			});
+		}
+	} catch (e) {
+		console.error(
+			`[SSO] Failed to publish sync event for membership role removal ${data.membership_id}:`,
+			e,
+		);
+	}
+
+	return { success: true };
+}

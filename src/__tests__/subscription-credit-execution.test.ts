@@ -28,6 +28,14 @@ const env = {} as Env;
 const request = () => ({ kind: 'consume', subscriptionId: subscription, recipientId: actor, poolKey: 'synthetic_pool',
   actionKey: 'synthetic_action', operationId });
 const settings = () => canonical.configuration as Record<string, unknown>;
+const opRoles = () => (canonical.configuration as { subscription_execution: { operationRoles: Record<string, string[]> } }).subscription_execution.operationRoles;
+/** Phase D mock: plan_role_permissions rows as the backfill migration produces them. */
+function permissionRows(operationRoles: Record<string, string[]>) {
+  const effective = { ...operationRoles };
+  if (!effective.reactivate && effective.cancel) effective.reactivate = effective.cancel;
+  return Object.entries(effective).flatMap(([operation, roles]) =>
+    roles.map(role => ({ permission_key: `subscription.${operation}`, role_id: { name: role } })));
+}
 describe('owner-authorized refresh through the existing private credit RPC', () => {
   const refresh = () => ({ kind: 'refresh', subscriptionId: subscription, recipientId: actor, ruleId, cursor: null });
   const features = [{ key: 'synthetic_credit', type: 'metered' }];
@@ -105,6 +113,7 @@ beforeEach(() => {
   } };
   io.query.mockImplementation(async (path: string) => path.startsWith('users?') ? [user]
     : path.startsWith('subscriptions?') ? [row]
+    : path.startsWith('plan_role_permissions?') ? permissionRows(opRoles())
     : path.startsWith('subscription_plan_publication_events?') ? [{ plan_id: plan, revision_id: revision, canonical_plan: canonical }] : []);
   io.lifecycle.mockResolvedValue({ state: state(), policy: policy(), activatedAt: now - 1000 });
   io.replay.mockResolvedValue(null);
@@ -422,6 +431,7 @@ describe('subscription execution owner authority', () => {
       ? { membership_status: 'active', roles: ['learner_role'] } : live);
     io.query.mockImplementation(async (path: string) => path.startsWith('users?')
       ? [{ ...user, id: path.includes(plan) ? plan : actor }] : path.startsWith('subscriptions?') ? [row]
+      : path.startsWith('plan_role_permissions?') ? permissionRows(opRoles())
       : [{ plan_id: plan, revision_id: revision, canonical_plan: canonical }]);
     expect(await prepareSubscriptionCreditExecution(env, 'signed', product, { ...request(), recipientId: plan }, []))
       .toMatchObject({ command: { recipient: { kind: 'managed_learner', id: plan } } });

@@ -6,6 +6,7 @@ export interface DbClient {
   queryOne<T = unknown>(path: string, options?: RequestInit): Promise<T | null>;
   mutate<T = unknown>(table: string, body: Record<string, unknown>, method?: string): Promise<T>;
   update(table: string, filter: Record<string, string>, body: Record<string, unknown>): Promise<void>;
+  remove(table: string, filter: Record<string, string>): Promise<void>;
   rpc<T = unknown>(fn: string, args?: Record<string, unknown>): Promise<T>;
   rpc(fn: string, args: Record<string, unknown>, responseShape: 'void'): Promise<void>;
   bulkInsert<T = unknown>(table: string, data: unknown[]): Promise<T[]>;
@@ -186,5 +187,26 @@ export function db(env: Env): DbClient {
     }
   }
 
-  return { query, queryOne, mutate, update, rpc, bulkInsert };
+  /** Delete rows matching a PostgREST filter (values are raw filter expressions, e.g. `eq.<id>`). */
+  async function remove(table: string, filter: Record<string, string>): Promise<void> {
+    const qs = Object.entries(filter)
+      .map(([col, expr]) => `${encodeURIComponent(col)}=${encodeURIComponent(expr)}`)
+      .join("&");
+    const { signal, clear } = withTimeout();
+    try {
+      const res = await fetch(`${base}/${table}?${qs}`, {
+        method: "DELETE",
+        signal,
+        headers: { ...headers, Prefer: "return=minimal" },
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`DB delete failed [${res.status}]: ${text}`);
+      }
+    } finally {
+      clear();
+    }
+  }
+
+  return { query, queryOne, mutate, update, remove, rpc, bulkInsert };
 }

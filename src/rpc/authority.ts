@@ -3,7 +3,7 @@ import { db, type DbClient } from "../lib/db";
 import { generateRefreshToken, hashPassword, hashToken } from "../lib/hash";
 import { exportPemAsJwk, getPublicJWK, signAccessToken, verifyAccessToken } from "../lib/jwt";
 import { endpointRateLimit } from "../lib/rate-limit";
-import { resolveEffectiveRoles } from "../lib/roles";
+import { resolveEffectivePermissions, resolveEffectiveRoles } from "../lib/roles";
 import { normalizeMetadata } from './public-identity-metadata';
 import { rotateRefreshToken, type RotationOutcome } from "../lib/session-rotation";
 import { performLogin } from "../routes/login";
@@ -393,11 +393,7 @@ async function loadIdentity(database: DbClient, userId: string, orgId: string | 
         : { roles: [], products: [], membership_status: "active" as const };
     if (!isStringArray(claims.roles) || !isStringArray(claims.products)) throw new Error("Invalid identity claims");
 
-    const roles = resolveEffectiveRoles({
-        claims,
-        userMetadata: user.user_metadata,
-        fallbackRole: "learner",
-    });
+    const roles = resolveEffectiveRoles({ claims });
 
     return {
         subject: user.id,
@@ -405,6 +401,7 @@ async function loadIdentity(database: DbClient, userId: string, orgId: string | 
         organizationId: (orgId && orgId.length > 0) ? orgId : PLATFORM_ORG_ID,
         roles,
         products: claims.products,
+        permissions: resolveEffectivePermissions({ claims }),
         membershipStatus: claims.membership_status,
         emailVerified: user.is_email_verified,
         userMetadata: normalizeMetadata(user.user_metadata),

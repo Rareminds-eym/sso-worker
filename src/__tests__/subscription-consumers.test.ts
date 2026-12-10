@@ -46,6 +46,13 @@ const bundle = () => ({
 });
 let row: Record<string, unknown>, listed: Record<string, unknown>[], pointers: unknown[], event: ReturnType<typeof canonical>, staged: ReturnType<typeof bundle>;
 let blocked: boolean, roles: string[], organizationRows: Record<string, unknown>[];
+/** Phase D mock: plan_role_permissions rows as the backfill migration produces them. */
+function permissionRows(operationRoles: Record<string, string[]>) {
+  const effective = { ...operationRoles };
+  if (!effective.reactivate && effective.cancel) effective.reactivate = effective.cancel;
+  return Object.entries(effective).flatMap(([operation, roles]) =>
+    roles.map(role => ({ permission_key: `subscription.${operation}`, role_id: { name: role } })));
+}
 function selected(path: string, rows: Record<string, unknown>[]) {
   const columns = new URL('https://isolated.invalid/' + path).searchParams.get('select')?.split(',');
   if (!columns) throw new Error('Expected explicit selected owner columns');
@@ -73,6 +80,7 @@ beforeEach(() => {
     if (path.startsWith('subscriptions?')) return selected(path, path.includes('&or=') ? listed : [row]);
     if (path.startsWith('organizations?')) return organizationRows;
     if (path.startsWith('subscription_plan_publications?')) return pointers;
+    if (path.startsWith('plan_role_permissions?')) return permissionRows(event.configuration.subscription_execution.operationRoles);
     if (path.startsWith('subscription_plan_publication_events?')) return [{ plan_id: plan, revision_id: revision, canonical_plan: event }];
     if (path.startsWith('subscription_plan_drafts?')) return [{ ...(path.includes('select=id,snapshot') ? { id: revision } : {}), snapshot: staged.draft, included_credits: staged.includedCredits, staged_by: actor, staged_at: new Date(now - 1000).toISOString() }];
     // No processed refund or pending refund freeze exists for this synthetic subscription.
