@@ -3,7 +3,7 @@ import { errors } from 'jose';
 import type { Env } from '../../types';
 import { db } from '../db';
 import { verifyAccessToken } from '../jwt';
-import { readSubscriptionLifecycle, commitSubscriptionLifecycle, readSubscriptionLifecyclePayment, readSubscriptionLifecycleReplay } from './lifecycle-persistence';
+import { readPublicationRows, readSubscriptionLifecycleRows, subscriptionLifecycleFrom, verifyLifecyclePublication, commitSubscriptionLifecycle, readSubscriptionLifecyclePayment, readSubscriptionLifecycleReplay } from './lifecycle-persistence';
 import { evaluateSubscriptionAccess, type LifecycleCapture, type LifecycleQuote, type LifecycleSettlement, type LifecycleApproval } from './lifecycle';
 import { preparePublishedIncludedCreditOccurrence } from './publication';
 import { validatePlanAuthoringSnapshot } from './authoring-context';
@@ -11,7 +11,7 @@ import { createPlanAuthoringRegistry } from './authoring';
 import { readPlanRevisionBundle } from './revision-bundle';
 import { validateCreditAuthoringContext } from './credit-authoring-context';
 import { array, choice, integer, invalid, record, text, uuid, databaseUuid } from './validation';
-import { readRefundCancellation, readSubscriptionCommerceFreeze, readSettledRetake, executeSubscriptionCommerce as executeCommerce } from './commerce-persistence';
+import { commerceFreezeFrom, readCommerceFreezeRows, readRefundCancellationRows, refundCancellationFrom, readSettledRetake, executeSubscriptionCommerce as executeCommerce } from './commerce-persistence';
 import { parseCommerceRequest } from './commerce';
 import { evidenceRows } from './operations-read';
 import { buildOperationRoles } from './operation-roles';
@@ -90,7 +90,21 @@ function equal(left: unknown, right: unknown): boolean {
 }
 
 /** Signed identity plus live canonical membership; no caller-supplied roles or actor. */
+/**
+ * Reads run in parallel, but each result is used (and each failure surfaces) at the point the
+ * sequential checks reach it, so a request gets the same answer as when the reads ran in turn.
+ */
+function take<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === 'rejected') throw result.reason;
+  return result.value;
+}
+
 export async function readSubscriptionActor(env: Env, token: unknown) {
+  return readLiveActor(await verifySubscriptionActorToken(env, token));
+}
+
+/** Local token checks only (no IO). */
+async function verifySubscriptionActorToken(env: Env, token: unknown) {
   if (typeof token !== 'string' || !token) throw new SubscriptionExecutionDenied();
   let claims;
   try { claims = await verifyAccessToken(token, env); }
@@ -98,12 +112,20 @@ export async function readSubscriptionActor(env: Env, token: unknown) {
   if (!('exp' in claims) || typeof claims.exp !== 'number' || claims.exp <= Date.now() / 1000
     || claims.membership_status !== 'active' || claims.is_email_verified !== true) throw new SubscriptionExecutionDenied();
   const actorId = uuid(claims.sub, 'actor'), orgId = databaseUuid(claims.org_id, 'actor.organization');
-  const database = db(env);
-  const users = await database.query<Record<string, unknown>>(
-    `users?select=id,is_blocked,is_email_verified,user_metadata&id=eq.${actorId}&limit=2`, undefined, 'json-array');
+  return { database: db(env), actorId, orgId };
+}
+
+/** The user row and live claims, read together. */
+async function readLiveActor({ database, actorId, orgId }: Awaited<ReturnType<typeof verifySubscriptionActorToken>>) {
+  const [usersRead, claimsRead] = await Promise.allSettled([
+    database.query<Record<string, unknown>>(
+      `users?select=id,is_blocked,is_email_verified,user_metadata&id=eq.${actorId}&limit=2`, undefined, 'json-array'),
+    database.rpc('get_jwt_claims', { p_user_id: actorId, p_org_id: orgId }),
+  ]);
+  const users = take(usersRead);
   if (users.length !== 1 || users[0].id !== actorId || users[0].is_blocked !== false || users[0].is_email_verified !== true
     || (users[0].user_metadata !== null && object(users[0].user_metadata, 'actor.metadata').must_change_password === true)) throw new SubscriptionExecutionDenied();
-  const live = object(await database.rpc('get_jwt_claims', { p_user_id: actorId, p_org_id: orgId }), 'actor.claims');
+  const live = object(take(claimsRead), 'actor.claims');
   if (live.membership_status !== 'active') throw new SubscriptionExecutionDenied();
   const roles = array(live.roles, 'actor.roles').map(v => text(v, 'actor.role'));
   return { database, actorId, orgId, roles };
@@ -112,8 +134,21 @@ export async function readSubscriptionActor(env: Env, token: unknown) {
 /** Internal trusted application transport. Product and feature inventory come from the app owner. */
 export async function readSubscriptionExecution(env: Env, token: unknown, subscriptionId: unknown, productId: unknown,
   operation: string = 'read') {
-  const owner = await readSubscriptionActor(env, token);
-  return readSubscriptionExecutionForOwner(owner, subscriptionId, productId, operation);
+  const verified = await verifySubscriptionActorToken(env, token);
+  const owner = readLiveActor(verified);
+  // The subscription reads need only its id, so they start with the actor reads. An invalid id
+  // starts nothing here; the owner read below rejects it after the actor checks, as before.
+  let reads: Promise<SubscriptionReads> | undefined;
+  try { reads = startSubscriptionReads(verified.database, uuid(subscriptionId, 'subscription.id')); } catch { reads = undefined; }
+  return readSubscriptionExecutionForOwner(await owner, subscriptionId, productId, operation, reads);
+}
+
+type SubscriptionReads = [PromiseSettledResult<unknown>, PromiseSettledResult<Record<string, unknown>[]>,
+  PromiseSettledResult<Record<string, unknown>[]>];
+/** Everything that needs only the subscription id: its row, refunds and refund freezes. Never rejects. */
+function startSubscriptionReads(database: Awaited<ReturnType<typeof readSubscriptionActor>>['database'], id: string) {
+  return Promise.allSettled([readSubscriptionLifecycleRows(database, id), readRefundCancellationRows(database, id),
+    readCommerceFreezeRows(database, id)]) as Promise<SubscriptionReads>;
 }
 
 /**
@@ -124,22 +159,30 @@ export async function readSubscriptionExecution(env: Env, token: unknown, subscr
  */
 export async function readSubscriptionExecutionForOwner(
   owner: Awaited<ReturnType<typeof readSubscriptionActor>>, subscriptionId: unknown, productId: unknown,
-  operation: string = 'read') {
+  operation: string = 'read', reads?: Promise<SubscriptionReads>) {
   const id = uuid(subscriptionId, 'subscription.id'), product = uuid(productId, 'product.id');
-  const rows = await owner.database.query<Record<string, unknown>>(
-    `subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,metadata&id=eq.${id}&limit=2`, undefined, 'json-array');
-  if (rows.length !== 1 || rows[0].id !== id || rows[0].product_id !== product) throw new SubscriptionExecutionDenied();
+  const [rowsRead, refundsRead, freezesRead] = await (reads ?? startSubscriptionReads(owner.database, id));
+  // One full row serves both the owner check and the lifecycle checks (formerly two reads).
+  const rows = take(rowsRead) as Record<string, unknown>[];
+  if (!Array.isArray(rows) || rows.length !== 1 || rows[0].id !== id || rows[0].product_id !== product) throw new SubscriptionExecutionDenied();
   const row = rows[0];
   const subject = row.is_organization_subscription === true
     ? { kind: 'organization' as const, id: uuid(row.organization_id, 'subscription.organization') }
     : { kind: 'user' as const, id: uuid(row.user_id, 'subscription.user') };
   if ((subject.kind === 'user' && subject.id !== owner.actorId)
     || (subject.kind === 'organization' && subject.id !== owner.orgId)) throw new SubscriptionExecutionDenied();
-  const stored = await readSubscriptionLifecycle(owner.database, id, product, subject);
+  const lifecycle = subscriptionLifecycleFrom(rows, id, product, subject);
+  // The publication event and the role permissions need only the plan revision; read both together.
+  const [eventsRead, permissionsRead] = await Promise.allSettled([
+    readPublicationRows(owner.database, lifecycle.state),
+    owner.database.query<{ permission_key: string; role_id: { name: string } }>(
+      'plan_role_permissions?select=permission_key,role_id(name)'
+      + `&plan_id=eq.${lifecycle.state.planId}&revision_id=eq.${lifecycle.state.revisionId}&limit=200`, undefined, 'json-array'),
+  ]);
+  const events = take(eventsRead) as Record<string, unknown>[];
+  const stored = verifyLifecyclePublication(lifecycle, events);
   const { state, policy } = stored;
-  const events = await owner.database.query<Record<string, unknown>>(
-    'subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan'
-    + `&plan_id=eq.${state.planId}&revision_id=eq.${state.revisionId}&limit=2`, undefined, 'json-array');
+  // The same event, now checked against the execution terms (formerly read a second time).
   if (events.length !== 1 || events[0].plan_id !== state.planId || events[0].revision_id !== state.revisionId) throw new Error('Published subscription terms unavailable');
   const canonical = record(events[0].canonical_plan, 'publication', ['id', 'code', 'productId', 'audiences', 'configuration']);
   const snapshot = validatePlanAuthoringSnapshot({ id: canonical.id, plan_code: canonical.code, product_id: canonical.productId,
@@ -152,9 +195,7 @@ export async function readSubscriptionExecutionForOwner(
   // The snapshot field is still validated above for revision integrity; it no
   // longer authorizes. Rows come from seed 20270401000000_seed_plan_role_permissions
   // (existing revisions) and from publication (new revisions).
-  const permissionRows = await owner.database.query<{ permission_key: string; role_id: { name: string } }>(
-    'plan_role_permissions?select=permission_key,role_id(name)'
-    + `&plan_id=eq.${state.planId}&revision_id=eq.${state.revisionId}&limit=200`, undefined, 'json-array');
+  const permissionRows = take(permissionsRead);
   if (permissionRows.length === 0) {
     // A published revision with no rows is missing data, not a denial. Fail loudly and
     // name it: this surfaced on QA as a runtime "hung" cancel with no usable error.
@@ -169,8 +210,8 @@ export async function readSubscriptionExecutionForOwner(
   const isEducationalLearnerRead = operation === 'read' && subject.kind === 'organization'
     && ['school', 'college', 'university'].includes(audience) && owner.roles.includes('learner');
   if ((!allowed.length || !owner.roles.some(role => allowed.includes(role))) && !isEducationalLearnerRead) throw new SubscriptionExecutionDenied();
-  const refundedCancellation = await readRefundCancellation(owner.database, id, product, subject);
-  const commerceFrozen = await readSubscriptionCommerceFreeze(owner.database, id, product, subject);
+  const refundedCancellation = refundCancellationFrom(take(refundsRead), id, product, subject);
+  const commerceFrozen = commerceFreezeFrom(take(freezesRead), id, product, subject);
   const lifecycleAccess = evaluateSubscriptionAccess(state, policy, Date.now());
   const effectiveExecution: Record<string, unknown> = { ...execution, operationRoles };
   return { ...owner, ...stored, subject, productId: product, audience, subscriptionEndsAt, configuration: snapshot.configuration,

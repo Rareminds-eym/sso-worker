@@ -43,9 +43,15 @@ function mirror(row: Record<string, unknown>, state: LifecycleState): void {
     fail('Lifecycle binding differs from existing subscription');
   }
 }
-async function publication(database: Database, state: Pick<LifecycleState, 'planId' | 'revisionId' | 'productId'>) {
-  const rows = await database.query<Record<string, unknown>>('subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan'
+/** Fetch only: the retained publication event for this plan revision. Validate with `publicationFrom`. */
+export function readPublicationRows(database: Database, state: Pick<LifecycleState, 'planId' | 'revisionId'>) {
+  return database.query<Record<string, unknown>>('subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan'
     + `&plan_id=eq.${uuid(state.planId, 'planId')}&revision_id=eq.${uuid(state.revisionId, 'revisionId')}&limit=2`, undefined, 'json-array');
+}
+async function publication(database: Database, state: Pick<LifecycleState, 'planId' | 'revisionId' | 'productId'>) {
+  return publicationFrom(await readPublicationRows(database, state), state);
+}
+function publicationFrom(rows: unknown, state: Pick<LifecycleState, 'planId' | 'revisionId' | 'productId'>) {
   if (!Array.isArray(rows) || rows.length !== 1) fail('Retained publication must resolve exactly once');
   const event = record(rows[0], 'publication', ['plan_id', 'revision_id', 'canonical_plan']);
   const canonical = record(event.canonical_plan, 'publication.canonical', ['id', 'code', 'productId', 'audiences', 'configuration']);
@@ -57,10 +63,21 @@ async function publication(database: Database, state: Pick<LifecycleState, 'plan
 /** Read only explicitly initialized existing rows; a legacy row is never implicitly activated. */
 export async function readSubscriptionLifecycle(database: Database, subscriptionId: string, productId: string, owner: Subject): Promise<{ state: LifecycleState; policy: LifecyclePolicy; activatedAt: number }> {
   const id = uuid(subscriptionId, 'subscriptionId'), product = uuid(productId, 'productId'), expectedSubject = subject(owner);
-  const rows = await database.query<Record<string, unknown>>('subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,metadata,plan_id,plan_revision_id,status,auto_renew,subscription_start_date,subscription_end_date,cancelled_at,lifecycle_version,trial_ends_at,payment_failed_at,scheduled_change,downgraded_at,validity,lifecycle_policy,lifecycle_activated_at'
-    + `&id=eq.${id}&limit=2`, undefined, 'json-array');
+  const stored = subscriptionLifecycleFrom(await readSubscriptionLifecycleRows(database, id), id, product, expectedSubject);
+  return verifyLifecyclePublication(stored, await readPublicationRows(database, stored.state));
+}
+
+/** Fetch only: the full subscription row, including owner and commercial-binding columns. */
+export function readSubscriptionLifecycleRows(database: Database, subscriptionId: string) {
+  return database.query<Record<string, unknown>>('subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,metadata,plan_id,plan_revision_id,status,auto_renew,subscription_start_date,subscription_end_date,cancelled_at,lifecycle_version,trial_ends_at,payment_failed_at,scheduled_change,downgraded_at,validity,lifecycle_policy,lifecycle_activated_at'
+    + `&id=eq.${uuid(subscriptionId, 'subscriptionId')}&limit=2`, undefined, 'json-array');
+}
+
+/** The row checks of `readSubscriptionLifecycle`, on rows fetched by `readSubscriptionLifecycleRows`. */
+export function subscriptionLifecycleFrom(rows: unknown, subscriptionId: string, productId: string, owner: Subject) {
+  const id = uuid(subscriptionId, 'subscriptionId'), product = uuid(productId, 'productId'), expectedSubject = subject(owner);
   if (!Array.isArray(rows) || rows.length !== 1) fail('Subscription must resolve exactly once');
-  const row = rows[0];
+  const row = rows[0] as Record<string, unknown>;
   if (!row || row.lifecycle_version === null || row.lifecycle_version === undefined || row.lifecycle_policy === null || row.lifecycle_activated_at === null) fail('Subscription lifecycle is not initialized');
   const activatedAt = milliseconds(row.lifecycle_activated_at);
   const now = Date.now();
@@ -70,7 +87,13 @@ export async function readSubscriptionLifecycle(database: Database, subscription
   if (state.downgradedAt !== undefined && state.downgradedAt !== null && state.downgradedAt < activatedAt) fail('Lifecycle downgrade precedes activation anchor');
   if (state.id !== id || state.productId !== product || !equal(state.subject, expectedSubject)) fail('Lifecycle subject or product differs');
   mirror(row, state);
-  const published = await publication(database, state);
+  return { row, state, policy, activatedAt };
+}
+
+/** The publication checks of `readSubscriptionLifecycle`, on events fetched by `readPublicationRows`. */
+export function verifyLifecyclePublication(stored: ReturnType<typeof subscriptionLifecycleFrom>, events: unknown) {
+  const { row, state, policy, activatedAt } = stored;
+  const published = publicationFrom(events, state);
   if (!equal(published.configuration.subscription_lifecycle, policy)) fail('Lifecycle policy differs from retained publication');
   const metadata = row.metadata !== null && typeof row.metadata === 'object' ? row.metadata as Record<string, unknown> : {};
   const execution = record(metadata.subscription_execution,'subscription.execution',['audience','subscriptionEndsAt']);
