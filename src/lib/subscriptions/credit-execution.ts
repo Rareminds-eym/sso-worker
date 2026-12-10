@@ -16,7 +16,6 @@ import { parseCommerceRequest } from './commerce';
 import { evidenceRows } from './operations-read';
 import { buildOperationRoles } from './operation-roles';
 import { prepareIncludedCreditRefresh } from './credit-occurrences';
-import { attachTrace, noTrace, subscriptionTrace, traceOf, traced, type SubscriptionTrace } from './trace';
 
 export class SubscriptionExecutionDenied extends Error {}
 const object = (value: unknown, path: string) => record(value, path,
@@ -24,16 +23,14 @@ const object = (value: unknown, path: string) => record(value, path,
 
 /** Resolve commerce identity from signed membership and retained owner eligibility only. */
 export async function executeSubscriptionCommerce(env: Env, token: unknown, productId: unknown, operationId: unknown, input: unknown) {
-  const trace = subscriptionTrace(env, 'executeSubscriptionCommerce');
   const request = parseCommerceRequest(input), product = uuid(productId, 'commerce.productId');
-  trace('start', { kind: request.kind, existing: request.expectedVersion !== 0 });
   if (request.kind !== 'activate' && !env.PAYMENT_WORKER) throw new Error('Subscription payment owner unavailable');
   if (request.expectedVersion !== 0) {
-    const context = await readSubscriptionExecution(env, token, request.subscriptionId, product, `commerce_${request.kind === 'checkout' || request.kind === 'void_order' ? 'order' : request.kind}`, trace);
+    const context = await readSubscriptionExecution(env, token, request.subscriptionId, product, `commerce_${request.kind === 'checkout' || request.kind === 'void_order' ? 'order' : request.kind}`);
     // Refund confirmation reads provider evidence for billing reconciliation after access revocation.
     if ((context.refundedCancellation || context.commerceFrozen) && request.kind !== 'refund_confirm') throw new SubscriptionExecutionDenied();
-    const receipt = await traced(trace, 'commerce-execute', () => executeCommerce(context.database, env.PAYMENT_WORKER,
-      { actorId: context.actorId, subject: context.subject, audience: context.audience }, product, uuid(operationId, 'commerce.operationId'), request));
+    const receipt = await executeCommerce(context.database, env.PAYMENT_WORKER,
+      { actorId: context.actorId, subject: context.subject, audience: context.audience }, product, uuid(operationId, 'commerce.operationId'), request);
     if (request.kind === 'settle') {
       const saved = record(receipt, 'commerce.receipt', ['kind', 'operationId', 'quoteId', 'settlement']);
       const settlement = record(saved.settlement, 'commerce.settlement', ['id', 'quoteId', 'subscriptionId', 'productId', 'subject', 'purpose', 'referenceId', 'providerPaymentId', 'amountMinor', 'currency', 'settledAt']);
@@ -44,19 +41,18 @@ export async function executeSubscriptionCommerce(env: Env, token: unknown, prod
       if (purpose !== 'retake') {
         // Settlement is durable before fulfillment. Explicit same-operation replay resumes
         // this owner transition; a failed transition never becomes a fulfilled acknowledgement.
-        await traced(trace, 'lifecycle-execute', () => executeSubscriptionLifecycle(env, token, product, operationId, { operation: purpose,
+        await executeSubscriptionLifecycle(env, token, product, operationId, { operation: purpose,
           subscriptionId: context.state.id, subject: context.subject, expectedVersion: request.expectedVersion,
           expectedRevisionId: request.expectedRevisionId, quoteId: request.quoteId, settlementId: operationId,
-          reason: purpose === 'renew' ? 'Paid subscription renewal' : 'Paid subscription upgrade' }));
+          reason: purpose === 'renew' ? 'Paid subscription renewal' : 'Paid subscription upgrade' });
       }
     }
-    trace('return');
     return receipt;
   }
-  const owner = await readSubscriptionActor(env, token, trace);
+  const owner = await readSubscriptionActor(env, token);
   if (request.subject.kind === 'user' ? request.subject.id !== owner.actorId : request.subject.id !== owner.orgId) throw new SubscriptionExecutionDenied();
-  const rows = await traced(trace, 'publication-events', () => owner.database.query<Record<string, unknown>>(
-    `subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan&revision_id=eq.${uuid(request.expectedRevisionId, 'commerce.revisionId')}&limit=2`, undefined, 'json-array'));
+  const rows = await owner.database.query<Record<string, unknown>>(
+    `subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan&revision_id=eq.${uuid(request.expectedRevisionId, 'commerce.revisionId')}&limit=2`, undefined, 'json-array');
   if (rows.length !== 1 || rows[0].revision_id !== request.expectedRevisionId) throw new Error('Commerce publication unavailable');
   const canonical = record(rows[0].canonical_plan, 'commerce.publication', ['id', 'code', 'productId', 'audiences', 'configuration']);
   if (canonical.productId !== product || canonical.id !== rows[0].plan_id) throw new SubscriptionExecutionDenied();
@@ -72,8 +68,8 @@ export async function executeSubscriptionCommerce(env: Env, token: unknown, prod
   }).filter(binding => binding.subjectKind === request.subject.kind && audiences.includes(binding.audience)
     && binding.roles.some(role => owner.roles.includes(role)));
   if (matches.length !== 1) throw new SubscriptionExecutionDenied();
-  const receipt = await traced(trace, 'commerce-execute', () => executeCommerce(owner.database, env.PAYMENT_WORKER,
-    { actorId: owner.actorId, subject: request.subject, audience: matches[0].audience }, product, uuid(operationId, 'commerce.operationId'), request));
+  const receipt = await executeCommerce(owner.database, env.PAYMENT_WORKER,
+    { actorId: owner.actorId, subject: request.subject, audience: matches[0].audience }, product, uuid(operationId, 'commerce.operationId'), request);
   if (request.kind === 'activate') {
     const saved = record(receipt, 'commerce.activation', ['kind', 'operationId', 'contractId', 'subscriptionId', 'productId', 'subject', 'revisionId']);
     if (saved.kind !== 'activation' || saved.operationId !== operationId || saved.contractId !== request.contractId
@@ -82,7 +78,6 @@ export async function executeSubscriptionCommerce(env: Env, token: unknown, prod
       throw new Error('Commerce activation acknowledgement differs');
     }
   }
-  trace('return');
   return receipt;
 }
 function equal(left: unknown, right: unknown): boolean {
@@ -95,29 +90,29 @@ function equal(left: unknown, right: unknown): boolean {
 }
 
 /** Signed identity plus live canonical membership; no caller-supplied roles or actor. */
-export async function readSubscriptionActor(env: Env, token: unknown, trace: SubscriptionTrace = noTrace) {
+export async function readSubscriptionActor(env: Env, token: unknown) {
   if (typeof token !== 'string' || !token) throw new SubscriptionExecutionDenied();
   let claims;
-  try { claims = await traced(trace, 'actor-verify-token', () => verifyAccessToken(token, env)); }
+  try { claims = await verifyAccessToken(token, env); }
   catch (error) { if (error instanceof errors.JOSEError) throw new SubscriptionExecutionDenied(); throw error; }
   if (!('exp' in claims) || typeof claims.exp !== 'number' || claims.exp <= Date.now() / 1000
     || claims.membership_status !== 'active' || claims.is_email_verified !== true) throw new SubscriptionExecutionDenied();
   const actorId = uuid(claims.sub, 'actor'), orgId = databaseUuid(claims.org_id, 'actor.organization');
   const database = db(env);
-  const users = await traced(trace, 'actor-user', () => database.query<Record<string, unknown>>(
-    `users?select=id,is_blocked,is_email_verified,user_metadata&id=eq.${actorId}&limit=2`, undefined, 'json-array'));
+  const users = await database.query<Record<string, unknown>>(
+    `users?select=id,is_blocked,is_email_verified,user_metadata&id=eq.${actorId}&limit=2`, undefined, 'json-array');
   if (users.length !== 1 || users[0].id !== actorId || users[0].is_blocked !== false || users[0].is_email_verified !== true
     || (users[0].user_metadata !== null && object(users[0].user_metadata, 'actor.metadata').must_change_password === true)) throw new SubscriptionExecutionDenied();
-  const live = object(await traced(trace, 'actor-claims', () => database.rpc('get_jwt_claims', { p_user_id: actorId, p_org_id: orgId })), 'actor.claims');
+  const live = object(await database.rpc('get_jwt_claims', { p_user_id: actorId, p_org_id: orgId }), 'actor.claims');
   if (live.membership_status !== 'active') throw new SubscriptionExecutionDenied();
   const roles = array(live.roles, 'actor.roles').map(v => text(v, 'actor.role'));
-  return attachTrace({ database, actorId, orgId, roles }, trace);
+  return { database, actorId, orgId, roles };
 }
 
 /** Internal trusted application transport. Product and feature inventory come from the app owner. */
 export async function readSubscriptionExecution(env: Env, token: unknown, subscriptionId: unknown, productId: unknown,
-  operation: string = 'read', trace: SubscriptionTrace = noTrace) {
-  const owner = await readSubscriptionActor(env, token, trace);
+  operation: string = 'read') {
+  const owner = await readSubscriptionActor(env, token);
   return readSubscriptionExecutionForOwner(owner, subscriptionId, productId, operation);
 }
 
@@ -131,9 +126,8 @@ export async function readSubscriptionExecutionForOwner(
   owner: Awaited<ReturnType<typeof readSubscriptionActor>>, subscriptionId: unknown, productId: unknown,
   operation: string = 'read') {
   const id = uuid(subscriptionId, 'subscription.id'), product = uuid(productId, 'product.id');
-  const trace = traceOf(owner);
-  const rows = await traced(trace, 'owner-subscription', () => owner.database.query<Record<string, unknown>>(
-    `subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,metadata&id=eq.${id}&limit=2`, undefined, 'json-array'));
+  const rows = await owner.database.query<Record<string, unknown>>(
+    `subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,metadata&id=eq.${id}&limit=2`, undefined, 'json-array');
   if (rows.length !== 1 || rows[0].id !== id || rows[0].product_id !== product) throw new SubscriptionExecutionDenied();
   const row = rows[0];
   const subject = row.is_organization_subscription === true
@@ -141,17 +135,15 @@ export async function readSubscriptionExecutionForOwner(
     : { kind: 'user' as const, id: uuid(row.user_id, 'subscription.user') };
   if ((subject.kind === 'user' && subject.id !== owner.actorId)
     || (subject.kind === 'organization' && subject.id !== owner.orgId)) throw new SubscriptionExecutionDenied();
-  const stored = await traced(trace, 'owner-lifecycle', () => readSubscriptionLifecycle(owner.database, id, product, subject));
+  const stored = await readSubscriptionLifecycle(owner.database, id, product, subject);
   const { state, policy } = stored;
-  const events = await traced(trace, 'owner-publication-events', () => owner.database.query<Record<string, unknown>>(
+  const events = await owner.database.query<Record<string, unknown>>(
     'subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan'
-    + `&plan_id=eq.${state.planId}&revision_id=eq.${state.revisionId}&limit=2`, undefined, 'json-array'));
+    + `&plan_id=eq.${state.planId}&revision_id=eq.${state.revisionId}&limit=2`, undefined, 'json-array');
   if (events.length !== 1 || events[0].plan_id !== state.planId || events[0].revision_id !== state.revisionId) throw new Error('Published subscription terms unavailable');
   const canonical = record(events[0].canonical_plan, 'publication', ['id', 'code', 'productId', 'audiences', 'configuration']);
-  trace('owner-snapshot:start');
   const snapshot = validatePlanAuthoringSnapshot({ id: canonical.id, plan_code: canonical.code, product_id: canonical.productId,
     applicable_entities: canonical.audiences, entity_config: canonical.configuration }, state.planId);
-  trace('owner-snapshot:done');
   if (snapshot.context.plan.productId !== product || !equal(snapshot.configuration.subscription_lifecycle, policy)) throw new Error('Published lifecycle policy differs');
   const execution = record(snapshot.configuration.subscription_execution, 'execution', ['schemaVersion', 'operationRoles', 'recipientRoles', 'consumptionTariffs']);
   if (execution.schemaVersion !== 1) invalid('execution.schemaVersion', 'unsupported schema version');
@@ -160,9 +152,9 @@ export async function readSubscriptionExecutionForOwner(
   // The snapshot field is still validated above for revision integrity; it no
   // longer authorizes. An absent table row set denies (fail-closed) — deploy
   // order: catalog migration + backfill first, then this reader.
-  const permissionRows = await traced(trace, 'owner-permissions', () => owner.database.query<{ permission_key: string; role_id: { name: string } }>(
+  const permissionRows = await owner.database.query<{ permission_key: string; role_id: { name: string } }>(
     'plan_role_permissions?select=permission_key,role_id(name)'
-    + `&plan_id=eq.${state.planId}&revision_id=eq.${state.revisionId}&limit=200`, undefined, 'json-array'));
+    + `&plan_id=eq.${state.planId}&revision_id=eq.${state.revisionId}&limit=200`, undefined, 'json-array');
   const operationRoles = buildOperationRoles(permissionRows);
   const allowed = array(operationRoles[operation], 'execution.operationRoles.operation').map(v => text(v, 'execution.role'));
   const binding = record(object(row.metadata, 'subscription.metadata').subscription_execution, 'subscription.execution', ['audience', 'subscriptionEndsAt']);
@@ -171,9 +163,8 @@ export async function readSubscriptionExecutionForOwner(
   const isEducationalLearnerRead = operation === 'read' && subject.kind === 'organization'
     && ['school', 'college', 'university'].includes(audience) && owner.roles.includes('learner');
   if ((!allowed.length || !owner.roles.some(role => allowed.includes(role))) && !isEducationalLearnerRead) throw new SubscriptionExecutionDenied();
-  const refundedCancellation = await traced(trace, 'owner-refund-cancellation', () => readRefundCancellation(owner.database, id, product, subject));
-  const commerceFrozen = await traced(trace, 'owner-commerce-freeze', () => readSubscriptionCommerceFreeze(owner.database, id, product, subject));
-  trace('owner-done');
+  const refundedCancellation = await readRefundCancellation(owner.database, id, product, subject);
+  const commerceFrozen = await readSubscriptionCommerceFreeze(owner.database, id, product, subject);
   const lifecycleAccess = evaluateSubscriptionAccess(state, policy, Date.now());
   const effectiveExecution: Record<string, unknown> = { ...execution, operationRoles };
   return { ...owner, ...stored, subject, productId: product, audience, subscriptionEndsAt, configuration: snapshot.configuration,
