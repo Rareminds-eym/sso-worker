@@ -34,6 +34,32 @@ import { resolveEffectivePermissions, resolveEffectiveRoles } from "./roles";
 
 // ─── Public types (per design "1. SSO Worker — Shared Rotation Module") ───────
 
+/** The issued session row, as `loadSession` reads it. */
+export interface IssuedSessionRow {
+    readonly id: string;
+    readonly user_id: string;
+    readonly org_id: string | null;
+    readonly expires_at: string;
+    readonly revoked: boolean;
+}
+export function readIssuedSession(database: DbClient, refreshHash: string) {
+    return database.queryOne<IssuedSessionRow>(
+        `sessions?refresh_token_hash=eq.${encodeURIComponent(refreshHash)}&revoked=eq.false&select=id,user_id,org_id,expires_at,revoked`,
+    );
+}
+export type MintedUser = { id: string; email: string; is_email_verified: boolean; is_blocked: boolean; user_metadata?: Record<string, unknown> };
+/**
+ * Reads a rotation already made, for the caller's session load to reuse: the user row and
+ * claims read to mint the access token, and (for a fresh rotation) the issued session row.
+ */
+export interface IssuedReads {
+    readonly userId: string;
+    readonly orgId: string | null;
+    readonly user: MintedUser;
+    readonly claims: JwtClaims;
+    readonly session?: { readonly refreshHash: string; readonly read: Promise<PromiseSettledResult<IssuedSessionRow | null>> };
+}
+
 export type RotationOutcome =
     | {
         kind: "rotated";
@@ -42,6 +68,7 @@ export type RotationOutcome =
         userId: string;
         orgId: string | null;
         familyId: string;
+        issued?: IssuedReads;
     }
     | {
         kind: "overlap";
@@ -50,6 +77,7 @@ export type RotationOutcome =
         userId: string;
         orgId: string | null;
         familyId: string;
+        issued?: IssuedReads;
     }
     | { kind: "theft"; userId: string; familyId: string }
     | { kind: "blocked"; userId: string; familyId: string }
@@ -132,17 +160,19 @@ export async function rotateRefreshToken(
     // 4. Resolve outcome.
     if (row.claimed) {
         // WINNER. Persist the grace entry BEFORE returning so a concurrent loser
-        // presenting the same old token can recover the replacement.
-        await env.RATE_LIMIT_KV.put(graceKey(oldHash), newRefreshToken, {
-            expirationTtl: REUSE_GRACE_INTERVAL_SEC,
-        });
-
-        const accessResult = await mintAccessToken(
-            database,
-            env,
-            row.user_id!,
-            row.org_id,
-        );
+        // presenting the same old token can recover the replacement. The write, the
+        // minting reads and the issued-session read run together; each result (or
+        // failure) is used in the original order, grace write first.
+        const sessionRead = Promise.allSettled([readIssuedSession(database, newRefreshHash)]).then(([result]) => result);
+        const [graceWrite, minted] = await Promise.allSettled([
+            env.RATE_LIMIT_KV.put(graceKey(oldHash), newRefreshToken, {
+                expirationTtl: REUSE_GRACE_INTERVAL_SEC,
+            }),
+            mintAccessToken(database, env, row.user_id!, row.org_id),
+        ]);
+        if (graceWrite.status === "rejected") throw graceWrite.reason;
+        if (minted.status === "rejected") throw minted.reason;
+        const accessResult = minted.value;
 
         if (accessResult === "blocked" || accessResult === "not_found") {
             await database.rpc<number>("revoke_token_family", { p_family_id: row.family_id! });
@@ -164,6 +194,8 @@ export async function rotateRefreshToken(
             userId: row.user_id!,
             orgId: row.org_id,
             familyId: row.family_id!,
+            issued: { userId: row.user_id!, orgId: row.org_id, user: accessResult.user, claims: accessResult.claims,
+                session: { refreshHash: newRefreshHash, read: sessionRead } },
         };
     }
 
@@ -258,6 +290,7 @@ async function resolveRevoked(
             userId,
             orgId,
             familyId,
+            issued: { userId, orgId, user: accessResult.user, claims: accessResult.claims },
         };
     }
 
@@ -318,9 +351,9 @@ export async function mintAccessToken(
     env: Env,
     userId: string,
     orgId: string | null,
-): Promise<{ token: string } | "blocked" | "not_found"> {
+): Promise<{ token: string; user: MintedUser; claims: JwtClaims } | "blocked" | "not_found"> {
     const [user, claims] = await Promise.all([
-        database.queryOne<{ id: string; email: string; is_email_verified: boolean; is_blocked: boolean; user_metadata?: Record<string, unknown> }>(
+        database.queryOne<MintedUser>(
             `users?id=eq.${encodeURIComponent(userId)}&select=id,email,is_email_verified,is_blocked,user_metadata`,
         ),
         database.rpc<JwtClaims>("get_jwt_claims", {
@@ -355,5 +388,5 @@ export async function mintAccessToken(
         env,
     );
 
-    return { token };
+    return { token, user, claims };
 }
