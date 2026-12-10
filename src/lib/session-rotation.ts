@@ -126,6 +126,8 @@ export async function rotateRefreshToken(
     ctx: ExecutionContext,
     presentedToken: string,
     rotationCtx: RotationContext,
+    // Callers that load the issued session (refreshCurrentSession) ask for it to be read with minting.
+    options: { readIssuedSession?: boolean } = {},
 ): Promise<RotationOutcome> {
     const database = db(env);
     const { ip, ua } = rotationCtx;
@@ -163,7 +165,9 @@ export async function rotateRefreshToken(
         // presenting the same old token can recover the replacement. The write, the
         // minting reads and the issued-session read run together; each result (or
         // failure) is used in the original order, grace write first.
-        const sessionRead = Promise.allSettled([readIssuedSession(database, newRefreshHash)]).then(([result]) => result);
+        const sessionRead = options.readIssuedSession
+            ? Promise.allSettled([readIssuedSession(database, newRefreshHash)]).then(([result]) => result)
+            : undefined;
         const [graceWrite, minted] = await Promise.allSettled([
             env.RATE_LIMIT_KV.put(graceKey(oldHash), newRefreshToken, {
                 expirationTtl: REUSE_GRACE_INTERVAL_SEC,
@@ -195,7 +199,7 @@ export async function rotateRefreshToken(
             orgId: row.org_id,
             familyId: row.family_id!,
             issued: { userId: row.user_id!, orgId: row.org_id, user: accessResult.user, claims: accessResult.claims,
-                session: { refreshHash: newRefreshHash, read: sessionRead } },
+                ...(sessionRead ? { session: { refreshHash: newRefreshHash, read: sessionRead } } : {}) },
         };
     }
 

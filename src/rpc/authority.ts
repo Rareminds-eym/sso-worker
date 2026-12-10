@@ -314,7 +314,7 @@ async function rotateSession(
     try {
         const limited = await checkCredentialRateLimit(env, input.refreshToken, "refresh", 30, dependencies);
         if (limited) return { ...limited, correlationId: input.correlationId };
-        const outcome = await dependencies.rotate(env, ctx, input.refreshToken, { ip: null, ua: null });
+        const outcome = await dependencies.rotate(env, ctx, input.refreshToken, { ip: null, ua: null }, { readIssuedSession: true });
         return adaptRotation(input, outcome, env, database, dependencies);
     } catch (error) {
         return transient(input, error);
