@@ -238,6 +238,14 @@ export async function getServiceSubscriptionCapacity(
   }
 }
 
+// Staged revision drafts are immutable, so a revision's plan name never changes. Per isolate, bounded.
+const planNames = new Map<string, string | null>();
+const PLAN_NAME_CACHE_SIZE = 500;
+function rememberPlanName(revisionId: string, name: string | null) {
+  if (planNames.size >= PLAN_NAME_CACHE_SIZE) planNames.delete(planNames.keys().next().value!);
+  planNames.set(revisionId, name);
+}
+
 /**
  * Resolve a user's newest active/pending subscription display row (plan names
  * from the published revision). Replaces SP shadow reads for account/display
@@ -259,11 +267,16 @@ export async function getServiceUserSubscription(
     const row = rows[0];
     let planName: string | null = null;
     if (typeof row.plan_revision_id === 'string') {
-      const drafts = await database.query<Record<string, unknown>>(
-        `subscription_plan_drafts?select=snapshot&id=eq.${row.plan_revision_id}&limit=2`, undefined, 'json-array');
-      if (Array.isArray(drafts) && drafts.length === 1) {
-        const snapshot = drafts[0].snapshot as Record<string, unknown> | undefined;
-        planName = typeof snapshot?.name === 'string' ? snapshot.name : null;
+      const revisionId = uuid(row.plan_revision_id, 'service.revisionId');
+      if (planNames.has(revisionId)) planName = planNames.get(revisionId)!;
+      else {
+        // Only the name, not the whole snapshot.
+        const drafts = await database.query<Record<string, unknown>>(
+          `subscription_plan_drafts?select=name:snapshot->name&id=eq.${revisionId}&limit=2`, undefined, 'json-array');
+        if (Array.isArray(drafts) && drafts.length === 1) {
+          planName = typeof drafts[0].name === 'string' ? drafts[0].name : null;
+          rememberPlanName(revisionId, planName);
+        }
       }
     }
     return { ...row, plan_name: planName, features: [] };
