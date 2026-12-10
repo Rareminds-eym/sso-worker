@@ -14,6 +14,7 @@ import { array, choice, integer, invalid, record, text, uuid, databaseUuid } fro
 import { readRefundCancellation, readSubscriptionCommerceFreeze, readSettledRetake, executeSubscriptionCommerce as executeCommerce } from './commerce-persistence';
 import { parseCommerceRequest } from './commerce';
 import { evidenceRows } from './operations-read';
+import { buildOperationRoles } from './operation-roles';
 import { prepareIncludedCreditRefresh } from './credit-occurrences';
 
 export class SubscriptionExecutionDenied extends Error {}
@@ -146,11 +147,16 @@ export async function readSubscriptionExecutionForOwner(
   if (snapshot.context.plan.productId !== product || !equal(snapshot.configuration.subscription_lifecycle, policy)) throw new Error('Published lifecycle policy differs');
   const execution = record(snapshot.configuration.subscription_execution, 'execution', ['schemaVersion', 'operationRoles', 'recipientRoles', 'consumptionTariffs']);
   if (execution.schemaVersion !== 1) invalid('execution.schemaVersion', 'unsupported schema version');
-  const operationRoles = object(execution.operationRoles, 'execution.operationRoles');
-  // Catalogs published before reactivate was a configured operation imply it from
-  // cancel: whoever may cancel a subscription may also reactivate it in-period.
-  const roleSource = operationRoles[operation] ?? (operation === 'reactivate' ? operationRoles.cancel : undefined);
-  const allowed = array(roleSource, 'execution.operationRoles.operation').map(v => text(v, 'execution.role'));
+  // Phase D: enforcement source is plan_role_permissions (backfilled from the
+  // snapshot's operationRoles, reactivate implication materialized as rows).
+  // The snapshot field is still validated above for revision integrity; it no
+  // longer authorizes. An absent table row set denies (fail-closed) — deploy
+  // order: catalog migration + backfill first, then this reader.
+  const permissionRows = await owner.database.query<{ permission_key: string; role_id: { name: string } }>(
+    'plan_role_permissions?select=permission_key,role_id(name)'
+    + `&plan_id=eq.${state.planId}&revision_id=eq.${state.revisionId}&limit=200`, undefined, 'json-array');
+  const operationRoles = buildOperationRoles(permissionRows);
+  const allowed = array(operationRoles[operation], 'execution.operationRoles.operation').map(v => text(v, 'execution.role'));
   const binding = record(object(row.metadata, 'subscription.metadata').subscription_execution, 'subscription.execution', ['audience', 'subscriptionEndsAt']);
   const audience = text(binding.audience, 'subscription.audience'), subscriptionEndsAt = binding.subscriptionEndsAt === null ? null : integer(binding.subscriptionEndsAt, 'subscription.endsAt', 1);
   if (!snapshot.context.audiences.includes(audience) || (state.periodEndsAt === null ? subscriptionEndsAt !== null : subscriptionEndsAt === null || subscriptionEndsAt < state.periodEndsAt)) throw new Error('Subscription commercial binding differs');
@@ -160,8 +166,9 @@ export async function readSubscriptionExecutionForOwner(
   const refundedCancellation = await readRefundCancellation(owner.database, id, product, subject);
   const commerceFrozen = await readSubscriptionCommerceFreeze(owner.database, id, product, subject);
   const lifecycleAccess = evaluateSubscriptionAccess(state, policy, Date.now());
+  const effectiveExecution: Record<string, unknown> = { ...execution, operationRoles };
   return { ...owner, ...stored, subject, productId: product, audience, subscriptionEndsAt, configuration: snapshot.configuration,
-    execution, authoringContext: snapshot.context, refundedCancellation, commerceFrozen,
+    execution: effectiveExecution, authoringContext: snapshot.context, refundedCancellation, commerceFrozen,
     access: refundedCancellation ? 'suspended' as const : commerceFrozen && lifecycleAccess === 'full' ? 'read_only' as const : lifecycleAccess };
 }
 
