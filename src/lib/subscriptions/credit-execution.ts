@@ -150,11 +150,17 @@ export async function readSubscriptionExecutionForOwner(
   // Phase D: enforcement source is plan_role_permissions (backfilled from the
   // snapshot's operationRoles, reactivate implication materialized as rows).
   // The snapshot field is still validated above for revision integrity; it no
-  // longer authorizes. An absent table row set denies (fail-closed) — deploy
-  // order: catalog migration + backfill first, then this reader.
+  // longer authorizes. Rows come from seed 20270401000000_seed_plan_role_permissions
+  // (existing revisions) and from publication (new revisions).
   const permissionRows = await owner.database.query<{ permission_key: string; role_id: { name: string } }>(
     'plan_role_permissions?select=permission_key,role_id(name)'
     + `&plan_id=eq.${state.planId}&revision_id=eq.${state.revisionId}&limit=200`, undefined, 'json-array');
+  if (permissionRows.length === 0) {
+    // A published revision with no rows is missing data, not a denial. Fail loudly and
+    // name it: this surfaced on QA as a runtime "hung" cancel with no usable error.
+    console.error(`[SUBSCRIPTION] plan_role_permissions missing for plan ${state.planId} revision ${state.revisionId}; apply seed 20270401000000_seed_plan_role_permissions.sql`);
+    throw new Error('Plan role permissions missing for published revision');
+  }
   const operationRoles = buildOperationRoles(permissionRows);
   const allowed = array(operationRoles[operation], 'execution.operationRoles.operation').map(v => text(v, 'execution.role'));
   const binding = record(object(row.metadata, 'subscription.metadata').subscription_execution, 'subscription.execution', ['audience', 'subscriptionEndsAt']);
