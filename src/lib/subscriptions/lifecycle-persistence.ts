@@ -67,9 +67,11 @@ export async function readSubscriptionLifecycle(database: Database, subscription
   return verifyLifecyclePublication(stored, await readPublicationRows(database, stored.state));
 }
 
-/** Fetch only: the full subscription row, including owner and commercial-binding columns. */
+/** The full subscription row, including owner and commercial-binding columns. */
+export const subscriptionLifecycleColumns = 'id,user_id,organization_id,is_organization_subscription,product_id,metadata,plan_id,plan_revision_id,status,auto_renew,subscription_start_date,subscription_end_date,cancelled_at,lifecycle_version,trial_ends_at,payment_failed_at,scheduled_change,downgraded_at,validity,lifecycle_policy,lifecycle_activated_at';
+/** Fetch only: the full subscription row. */
 export function readSubscriptionLifecycleRows(database: Database, subscriptionId: string) {
-  return database.query<Record<string, unknown>>('subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,metadata,plan_id,plan_revision_id,status,auto_renew,subscription_start_date,subscription_end_date,cancelled_at,lifecycle_version,trial_ends_at,payment_failed_at,scheduled_change,downgraded_at,validity,lifecycle_policy,lifecycle_activated_at'
+  return database.query<Record<string, unknown>>(`subscriptions?select=${subscriptionLifecycleColumns}`
     + `&id=eq.${uuid(subscriptionId, 'subscriptionId')}&limit=2`, undefined, 'json-array');
 }
 

@@ -76,10 +76,23 @@ export async function readPlanRevisionBundles(
 ): Promise<ReadonlyMap<string, StagedPlanRevisionBundle>> {
   const expected = new Map(requests.map(item => [uuid(item.revisionId, 'revisionId'), item.registry]));
   if (expected.size !== requests.length) throw new CatalogPersistenceError('Duplicate bundled revision request');
+  return planRevisionBundlesFrom(expected.size ? await readPlanRevisionBundleRows(client, [...expected.keys()]) : [], requests);
+}
+
+/** Fetch only: the drafts for these revision ids. Validate with `planRevisionBundlesFrom`. */
+export function readPlanRevisionBundleRows(client: { query: (...args: Parameters<DbClient['query']>) => Promise<unknown[]> },
+  revisionIds: readonly string[]) {
+  const ids = revisionIds.map(id => uuid(id, 'revisionId'));
+  return client.query(
+    `subscription_plan_drafts?select=id,snapshot,included_credits,staged_by,staged_at&id=in.(${ids.join(',')})&limit=${ids.length + 1}`);
+}
+
+/** The checks of `readPlanRevisionBundles`, on rows fetched by `readPlanRevisionBundleRows`. */
+export function planRevisionBundlesFrom(rows: unknown, requests: readonly { revisionId: string; registry: CreditPolicyRegistry }[]) {
+  const expected = new Map(requests.map(item => [uuid(item.revisionId, 'revisionId'), item.registry]));
+  if (expected.size !== requests.length) throw new CatalogPersistenceError('Duplicate bundled revision request');
   const result = new Map<string, StagedPlanRevisionBundle>();
   if (!expected.size) return result;
-  const rows = await client.query(
-    `subscription_plan_drafts?select=id,snapshot,included_credits,staged_by,staged_at&id=in.(${[...expected.keys()].join(',')})&limit=${expected.size + 1}`);
   if (!Array.isArray(rows) || rows.length !== expected.size) throw new CatalogPersistenceError('Bundled revisions must resolve exactly once');
   for (const raw of rows) {
     const row = record(raw, 'storedBundle', ['id', 'snapshot', 'included_credits', 'staged_by', 'staged_at']);

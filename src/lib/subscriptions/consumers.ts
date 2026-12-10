@@ -3,10 +3,13 @@ import { db, type DbClient } from '../db';
 import { authorizeSubscriptionAdministrator, createPlanAuthoringRegistry } from './authoring';
 import { validatePlanAuthoringSnapshot } from './authoring-context';
 import { validateCreditAuthoringContext } from './credit-authoring-context';
-import { readSubscriptionActionBindings, readSubscriptionActor, readSubscriptionExecutionForOwner, SubscriptionExecutionDenied } from './credit-execution';
+import { readLiveActor, readSubscriptionActionBindings, readSubscriptionActor, readSubscriptionExecutionForOwner, startPublicationReads, SubscriptionExecutionDenied,
+  take, verifySubscriptionActorToken, type SubscriptionPrefetch, type SubscriptionReads } from './credit-execution';
+import { readCommerceFreezeRows, readRefundCancellationRows } from './commerce-persistence';
+import { subscriptionLifecycleColumns } from './lifecycle-persistence';
 import { evidenceRows } from './operations-read';
 import { publicationPresentationKeys, readAddOnFeatureKeys, readCourseLtePreview, readFeatureDisclosures, readSalesStartingPrice, validatePlanPublicationCompleteness } from './publication-readiness';
-import { readPlanRevisionBundles } from './revision-bundle';
+import { planRevisionBundlesFrom, readPlanRevisionBundleRows } from './revision-bundle';
 import type { PlanRevisionBundle } from './revision-bundle';
 import { loadCatalogAudiences, resolveCatalogAudience } from './catalog-audience';
 import { loadCatalogOwnerInputs } from './catalog-owner-inputs';
@@ -40,21 +43,45 @@ function cursorValue(value: unknown): string | null {
 }
 
 /** Discover only canonical subjects bound to the signed actor's live organization. */
-export async function listSubscriptionExecutions(env: Env, token: unknown, productId: unknown, cursor?: unknown) {
-  const owner = await readSubscriptionActor(env, token), product = uuid(productId, 'product'), after = cursorValue(cursor);
-  const rows = await owner.database.query<Record<string, unknown>>(
-    'subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,plan_id,status,lifecycle_version,plan_revision_id'
-    + `&product_id=eq.${product}&or=(and(is_organization_subscription.is.true,organization_id.eq.${owner.orgId}),and(is_organization_subscription.not.is.true,user_id.eq.${owner.actorId}))`
+const discoveryKeys = ['id', 'user_id', 'organization_id', 'is_organization_subscription', 'product_id', 'plan_id', 'status', 'lifecycle_version', 'plan_revision_id'] as const;
+/** Discovery selects the full lifecycle row, so each listed row also serves the per-row owner read. */
+function readDiscoveryRows(database: DbClient, actor: { actorId: string; orgId: string }, product: string, after: string | null) {
+  return database.query<Record<string, unknown>>(
+    `subscriptions?select=${subscriptionLifecycleColumns}`
+    + `&product_id=eq.${product}&or=(and(is_organization_subscription.is.true,organization_id.eq.${actor.orgId}),and(is_organization_subscription.not.is.true,user_id.eq.${actor.actorId}))`
     + `&order=id.asc&limit=${PAGE_SIZE}` + (after ? `&id=gt.${after}` : ''), undefined, 'json-array');
+}
+
+/** Start the per-row reads for an initialized row. Validation happens later, in row order; nothing here throws. */
+function prefetchRow(database: DbClient, raw: unknown): SubscriptionPrefetch | undefined {
+  try {
+    const row = raw as Record<string, unknown>;
+    if (row.lifecycle_version === null || row.lifecycle_version === undefined) return undefined;
+    const id = uuid(row.id, 'subscription.id');
+    const revision = { planId: uuid(row.plan_id, 'subscription.planId'), revisionId: uuid(row.plan_revision_id, 'subscription.revisionId') };
+    return {
+      reads: Promise.allSettled([Promise.resolve([row]), readRefundCancellationRows(database, id), readCommerceFreezeRows(database, id)]) as Promise<SubscriptionReads>,
+      publication: { ...revision, reads: startPublicationReads(database, revision) },
+    };
+  } catch { return undefined; }
+}
+
+export async function listSubscriptionExecutions(env: Env, token: unknown, productId: unknown, cursor?: unknown) {
+  // Discovery starts only after the actor checks: a blocked or revoked identity causes no discovery IO.
+  const owner = await readSubscriptionActor(env, token), product = uuid(productId, 'product'), after = cursorValue(cursor);
+  const rows = await readDiscoveryRows(owner.database, owner, product, after);
   if (!Array.isArray(rows) || rows.length > PAGE_SIZE) throw new Error('Subscription discovery exceeded response budget');
+  // Every initialized row's reads start now, together; rows are still checked one by one below.
+  const prefetched = rows.map(raw => prefetchRow(owner.database, raw));
   const items: {
     id: string; planId: string; productId: string; subject: { kind: 'user' | 'organization'; id: string };
     status: typeof statuses[number]; kind: 'initialized' | 'uninitialized'; revisionId: string | null;
     version: number | null; lifecycleOperations: typeof lifecycleOperations[number][]
   }[] = [];
   let last = after;
-  for (const raw of rows) {
-    const row = record(raw, 'subscription', ['id', 'user_id', 'organization_id', 'is_organization_subscription', 'product_id', 'plan_id', 'status', 'lifecycle_version', 'plan_revision_id']);
+  for (const [index, raw] of rows.entries()) {
+    const full = record(raw, 'subscription', subscriptionLifecycleColumns.split(','));
+    const row = Object.fromEntries(discoveryKeys.map(key => [key, full[key]]));
     const id = uuid(row.id, 'subscription.id'), planId = uuid(row.plan_id, 'subscription.planId');
     const subject = row.is_organization_subscription === true
       ? { kind: 'organization' as const, id: uuid(row.organization_id, 'subscription.organization') }
@@ -71,7 +98,7 @@ export async function listSubscriptionExecutions(env: Env, token: unknown, produ
       continue;
     }
     try {
-      const context = await readSubscriptionExecutionForOwner(owner, id, product);
+      const context = await readSubscriptionExecutionForOwner(owner, id, product, 'read', prefetched[index]);
       if (context.state.planId !== planId || context.state.revisionId !== row.plan_revision_id
         || context.state.status !== status || context.subject.id !== subject.id || context.subject.kind !== subject.kind) {
         throw new Error('Subscription discovery changed while reading authoritative state');
@@ -143,18 +170,23 @@ function assessmentQuotaPeriod(configuration: Record<string, unknown>, draft: Pl
   return period;
 }
 
+function readPublicationPointers(database: DbClient, product: string, after: string | null) {
+  return database.query<Record<string, unknown>>(
+    'subscription_plan_publications?select=plan_id,revision_id,plans!inner(id,product_id,is_active)'
+    + `&plans.product_id=eq.${product}&plans.is_active=eq.true&order=plan_id.asc&limit=${PAGE_SIZE}`
+    + (after ? `&plan_id=gt.${after}` : ''), undefined, 'json-array');
+}
+
 /**
  * The single published-catalog reader for every surface: customer cards, quotes and the admin view read the same
  * immutable published terms. `audience` null with `allAudiences` false lists nothing (fail closed).
  */
 async function readPublishedPage(database: DbClient, product: string, features: unknown, after: string | null,
   include: (audiences: readonly string[]) => boolean,
-  promo?: { planId: string; audience: string; priceAdjustmentMinor: number }, extendedPresentation = true) {
+  promo?: { planId: string; audience: string; priceAdjustmentMinor: number }, extendedPresentation = true,
+  pointersRead?: Promise<[PromiseSettledResult<Record<string, unknown>[]>]>) {
   const tax = loadTaxPolicy();
-  const rows = await database.query<Record<string, unknown>>(
-    'subscription_plan_publications?select=plan_id,revision_id,plans!inner(id,product_id,is_active)'
-    + `&plans.product_id=eq.${product}&plans.is_active=eq.true&order=plan_id.asc&limit=${PAGE_SIZE}`
-    + (after ? `&plan_id=gt.${after}` : ''), undefined, 'json-array');
+  const rows = take((await (pointersRead ?? Promise.allSettled([readPublicationPointers(database, product, after)])))[0]);
   if (!Array.isArray(rows) || rows.length > PAGE_SIZE) throw new Error('Published catalog exceeded response budget');
   let last = after;
   const pointers = rows.map(raw => {
@@ -168,10 +200,16 @@ async function readPublishedPage(database: DbClient, product: string, features: 
     return { planId, revisionId };
   });
   // Capture pointers once. Events and drafts are immutable, so a later publication cannot mix revisions.
-  const events = pointers.length ? await database.query<Record<string, unknown>>(
-    'subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan'
-    + `&or=(${pointers.map(item => `and(plan_id.eq.${item.planId},revision_id.eq.${item.revisionId})`).join(',')})&limit=${pointers.length + 1}`,
-    undefined, 'json-array') : [];
+  // Both need only the captured pointers, so they are read together.
+  const [eventsRead, draftsRead] = await Promise.allSettled(pointers.length ? [
+    database.query<Record<string, unknown>>(
+      'subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan'
+      + `&or=(${pointers.map(item => `and(plan_id.eq.${item.planId},revision_id.eq.${item.revisionId})`).join(',')})&limit=${pointers.length + 1}`,
+      undefined, 'json-array'),
+    // Duplicate revisions are rejected below before these rows are used.
+    readPlanRevisionBundleRows(database, [...new Set(pointers.map(item => item.revisionId))]),
+  ] : [Promise.resolve([]), Promise.resolve([])]);
+  const events = take(eventsRead);
   if (!Array.isArray(events) || events.length !== pointers.length) throw new Error('Published catalog event unavailable');
   const expected = new Map(pointers.map(item => [item.revisionId, item.planId]));
   if (expected.size !== pointers.length) throw new Error('Published catalog revision differs');
@@ -193,7 +231,7 @@ async function readPublishedPage(database: DbClient, product: string, features: 
     const registry = createPlanAuthoringRegistry(credit, product, features);
     return { planId, revisionId, snapshot, credit, registry };
   });
-  const revisions = await readPlanRevisionBundles(database, contexts);
+  const revisions = planRevisionBundlesFrom(take(draftsRead), contexts);
   const plans = [];
   for (const { planId, revisionId, snapshot, credit, registry } of contexts) {
     const staged = revisions.get(revisionId)!;
@@ -230,11 +268,20 @@ async function readPublishedPage(database: DbClient, product: string, features: 
 
 export async function listPublishedSubscriptionPlans(env: Env, token: unknown, productId: unknown, features: unknown, cursor?: unknown,
   promoPlanId?: unknown, priceAdjustmentMinor?: unknown, extendedPresentation = true) {
-  const owner = await readSubscriptionActor(env, token), product = uuid(productId, 'product'), after = cursorValue(cursor);
+  const verified = await verifySubscriptionActorToken(env, token);
+  const actor = readLiveActor(verified);
+  // The organization needs only the signed org id, and the publication pointers only the product and
+  // cursor, so both are read with the actor; their results are used after the actor checks, as before.
+  // The pointers are a product-wide public list; nothing actor-specific is read before the checks.
+  const organizationsRead = Promise.allSettled([verified.database.query<{ id: string; metadata: unknown }>(
+    `organizations?select=id,metadata&id=eq.${verified.orgId}&deleted_at=is.null&limit=2`, undefined, 'json-array')]);
+  let pointersRead: Promise<[PromiseSettledResult<Record<string, unknown>[]>]> | undefined;
+  try { pointersRead = Promise.allSettled([readPublicationPointers(verified.database, uuid(productId, 'product'), cursorValue(cursor))]); }
+  catch { pointersRead = undefined; }
+  const owner = await actor, product = uuid(productId, 'product'), after = cursorValue(cursor);
   const inputs = loadCatalogOwnerInputs();
   // Each buyer browses only its own audience (owner decision); no organization type means no plans.
-  const organizations = await owner.database.query<{ id: string; metadata: unknown }>(
-    `organizations?select=id,metadata&id=eq.${owner.orgId}&deleted_at=is.null&limit=2`, undefined, 'json-array');
+  const organizations = take((await organizationsRead)[0]);
   if (organizations.length > 1 || (organizations.length === 1 && organizations[0].id !== owner.orgId)) throw new Error('Actor organization differs');
   const audience = resolveCatalogAudience(organizations[0] ?? null, owner.roles, inputs, loadCatalogAudiences(inputs));
   // SkillPassport decides and names both the one plan and the bounded amount; both are optional
@@ -243,7 +290,7 @@ export async function listPublishedSubscriptionPlans(env: Env, token: unknown, p
     ? { planId: uuid(promoPlanId, 'commerce.promoPlanId'), audience, priceAdjustmentMinor: integer(priceAdjustmentMinor, 'commerce.priceAdjustmentMinor') }
     : undefined;
   const page = await readPublishedPage(owner.database, product, features, after,
-    audiences => audience !== null && audiences.includes(audience), promo, extendedPresentation);
+    audiences => audience !== null && audiences.includes(audience), promo, extendedPresentation, pointersRead);
   return {
     // The buyer subject for this audience (owner input): individuals buy for themselves, institutions for the organization.
     schemaVersion: 1 as const, actorId: owner.actorId, productId: product, audience,
