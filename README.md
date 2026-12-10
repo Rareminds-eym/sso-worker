@@ -344,6 +344,14 @@ The migration is additive and can be applied while the previous worker is runnin
 Run `python3 scripts/test-password-reset-db.py` to verify locking, rollback, and
 permissions in a disposable PostgreSQL Docker container (no application database access).
 
+Before deploying any version that includes commit `46d09a3` (subscription roles read
+from `plan_role_permissions`), make sure the target database has rows for every published
+plan revision. If it doesn't, apply
+`supabase/seed/<env>/20270401000000_seed_plan_role_permissions.sql`. Without those rows,
+subscription discovery and checkout fail for every subscriber. The checklist and the list of
+databases where it has been applied are in
+[supabase/README.md](supabase/README.md#subscription-plan-role-permissions-required-before-deploying-the-reader).
+
 Configure `wrangler.toml`:
 ```toml
 [vars]
