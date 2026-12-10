@@ -103,15 +103,17 @@ describe('subscription consumer discovery using production owner readers and iso
     expect(io.query.mock.calls.some(([path]) => path.includes(`product_id=eq.${product}`) && path.includes(`organization_id.eq.${organization}`)
       && path.includes(`user_id.eq.${actor}`) && path.includes('limit=50'))).toBe(true);
   });
-  it('resolves the signed actor once for a multi-row discovery page', async () => {
-    const secondId = 'b0000000-0000-4000-8000-000000000002';
-    const second = { ...row, id: secondId };
-    listed = [row, second];
+  it.each([2, 49, 50])('resolves the signed actor once for a %i-row discovery page; only a full page continues', async count => {
+    listed = Array.from({ length: count }, (_, index) => ({ ...row, id: `b0000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}` }));
     const original = io.query.getMockImplementation()!;
-    io.query.mockImplementation(async (path: string) => path.startsWith('subscriptions?') && path.includes(`id=eq.${secondId}`) ? [second] : original(path));
+    io.query.mockImplementation(async (path: string) => {
+      const match = path.startsWith('subscriptions?') && !path.includes('&or=') && listed.find(item => path.includes(`id=eq.${item.id}`));
+      return match ? [match] : original(path);
+    });
     io.token.mockClear();
     const result = await listSubscriptionExecutions(env, 'verified-token', product);
-    expect(result.items).toHaveLength(2);
+    expect(result.items).toHaveLength(count);
+    expect(result.nextCursor).toBe(count === 50 ? listed[49].id : null);
     expect(io.token).toHaveBeenCalledTimes(1);
   });
   it('reports uninitialized own subscriptions without loading or fabricating lifecycle terms', async () => {
