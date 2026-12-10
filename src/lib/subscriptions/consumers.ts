@@ -13,6 +13,7 @@ import { loadCatalogOwnerInputs } from './catalog-owner-inputs';
 import { MAX_PROMO_ADJUSTMENT_MINOR } from './commerce';
 import { loadTaxPolicy, type TaxPolicy } from './tax-policy';
 import { array, choice, integer, invalid, record, text, uuid } from './validation';
+import { subscriptionTrace, traced } from './trace';
 
 export interface PresentationCopy {
   readonly tagline: string; readonly positioning: string; readonly description: string;
@@ -37,11 +38,13 @@ function cursorValue(value: unknown): string | null {
 
 /** Discover only canonical subjects bound to the signed actor's live organization. */
 export async function listSubscriptionExecutions(env: Env, token: unknown, productId: unknown, cursor?: unknown) {
-  const owner = await readSubscriptionActor(env, token), product = uuid(productId, 'product'), after = cursorValue(cursor);
-  const rows = await owner.database.query<Record<string, unknown>>(
+  const trace = subscriptionTrace(env, 'listSubscriptionExecutions');
+  trace('start', { cursor: cursor !== null && cursor !== undefined });
+  const owner = await readSubscriptionActor(env, token, trace), product = uuid(productId, 'product'), after = cursorValue(cursor);
+  const rows = await traced(trace, 'subscriptions', () => owner.database.query<Record<string, unknown>>(
     'subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,plan_id,status,lifecycle_version,plan_revision_id'
     + `&product_id=eq.${product}&or=(and(is_organization_subscription.is.true,organization_id.eq.${owner.orgId}),and(is_organization_subscription.not.is.true,user_id.eq.${owner.actorId}))`
-    + `&order=id.asc&limit=${PAGE_SIZE}` + (after ? `&id=gt.${after}` : ''), undefined, 'json-array');
+    + `&order=id.asc&limit=${PAGE_SIZE}` + (after ? `&id=gt.${after}` : ''), undefined, 'json-array'));
   if (!Array.isArray(rows) || rows.length > PAGE_SIZE) throw new Error('Subscription discovery exceeded response budget');
   const items: {
     id: string; planId: string; productId: string; subject: { kind: 'user' | 'organization'; id: string };
@@ -66,6 +69,7 @@ export async function listSubscriptionExecutions(env: Env, token: unknown, produ
       items.push({ id, planId, productId: product, subject, status, kind: 'uninitialized', revisionId: null, version: null, lifecycleOperations: [] });
       continue;
     }
+    trace('row', { index: items.length, initialized: true });
     try {
       const context = await readSubscriptionExecutionForOwner(owner, id, product);
       if (context.state.planId !== planId || context.state.revisionId !== row.plan_revision_id
@@ -90,10 +94,12 @@ export async function listSubscriptionExecutions(env: Env, token: unknown, produ
         version: integer(context.state.version, 'subscription.version', 1), lifecycleOperations: permitted
       });
     } catch (error) {
+      trace('row-error', { error: error instanceof Error ? error.name : typeof error, denied: error instanceof SubscriptionExecutionDenied });
       // Denied rows are excluded, but owner failures cannot become a misleading empty catalog.
       if (!(error instanceof SubscriptionExecutionDenied)) throw error;
     }
   }
+  trace('return', { items: items.length, rows: rows.length });
   // A short page may be a PostgREST row cap; continue until an actual empty page.
   return { schemaVersion: 1 as const, actorId: owner.actorId, productId: product, items, nextCursor: rows.length ? last : null };
 }
@@ -265,12 +271,14 @@ const commerceQuoteKeys = ['id','actorId','subscriptionId','productId','subject'
  * Returns { pending: false } when nothing is recoverable.
  */
 export async function readPendingCommerceCheckout(env: Env, token: unknown, productId: unknown) {
-  const owner = await readSubscriptionActor(env, token), product = uuid(productId, 'product');
+  const trace = subscriptionTrace(env, 'getPendingCommerceCheckout');
+  trace('start');
+  const owner = await readSubscriptionActor(env, token, trace), product = uuid(productId, 'product');
   const now = Date.now();
-  const operations = (filter: string) => evidenceRows(owner.database, 'subscription_commerce_operations', filter);
+  const operations = (filter: string, stage = 'operations') => traced(trace, stage, () => evidenceRows(owner.database, 'subscription_commerce_operations', filter));
   const quotes = await operations(
     `command->identity->>actorId=eq.${owner.actorId}&command->identity->>productId=eq.${product}`
-    + `&command->identity->request->>kind=eq.quote&order=committed_at.desc&limit=5`);
+    + `&command->identity->request->>kind=eq.quote&order=committed_at.desc&limit=5`, 'quotes');
   for (const candidate of quotes) {
     const quote = record(candidate.evidence, 'pending.quote', commerceQuoteKeys);
     const identity = record(candidate.identity, 'pending.identity', ['operationId','actorId','subject','audience','productId','request']);
@@ -280,7 +288,7 @@ export async function readPendingCommerceCheckout(env: Env, token: unknown, prod
     const quoteId = uuid(quote.id, 'pending.quote.id');
     const byQuote = (kind: string) => operations(
       `command->identity->>actorId=eq.${owner.actorId}&command->identity->request->>kind=eq.${kind}`
-      + `&command->identity->request->>quoteId=eq.${quoteId}&order=committed_at.desc&limit=2`);
+      + `&command->identity->request->>quoteId=eq.${quoteId}&order=committed_at.desc&limit=2`, kind);
     const settles = await byQuote('settle');
     if (settles.some(row => row.receipt !== null && row.receipt !== undefined)) return { pending: false } as const;
     const orders = await byQuote('order');
@@ -303,5 +311,6 @@ export async function readPendingCommerceCheckout(env: Env, token: unknown, prod
       settlementRequest: settleRow ? settleRequest : null,
     };
   }
+  trace('return', { pending: false });
   return { pending: false } as const;
 }

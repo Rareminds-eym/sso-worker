@@ -164,6 +164,20 @@ SUPABASE_URL = "https://iwnmssuhlifpufttyjbj.supabase.co"
 SKILLPASSPORT_URL = "https://skillpassport-qa.pages.dev"
 ALLOWED_ORIGINS = "http://localhost:3000,http://localhost:5173,http://localhost:8788,http://localhost:8789,https://skillpassport-qa.pages.dev,https://lte-qa.pages.dev"
 ALLOWED_APP_URLS = "https://skillpassport-qa.pages.dev,https://skillpassport-qa.pages.dev/auth/callback,https://lte-qa.pages.dev,https://lte-qa.pages.dev/auth/callback,http://localhost:3000,http://localhost:8788,http://localhost:8789,http://localhost:8789/auth/callback"
+# TEMPORARY: step logs for hung subscription RPCs (src/lib/subscriptions/trace.ts). Remove with the fix.
+SUBSCRIPTION_TRACE = "true"
+
+# TEMPORARY: sample every QA trace so each database subrequest of a hung RPC is visible.
+# Overrides the top-level 1% trace sampling for QA only; restore by deleting this block.
+[env.qa.observability]
+enabled = true
+
+[env.qa.observability.logs]
+head_sampling_rate = 1
+
+[env.qa.observability.traces]
+enabled = true
+head_sampling_rate = 1
 
 # Avoid running the inherited daily reconciliation against the shared dev DB.
 [env.qa.triggers]

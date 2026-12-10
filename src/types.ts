@@ -76,6 +76,8 @@ export interface Env {
   PAYMENT_WORKER?: CommerceProvider;
   /** Existing platform context used to select code-owned integration profiles. */
   ENVIRONMENT?: string;
+  /** TEMPORARY QA diagnostic: 'true' enables subscription RPC step logs (lib/subscriptions/trace.ts). */
+  SUBSCRIPTION_TRACE?: string;
   /** Read-only named capability on the existing dashboard deployment. */
   ZOHO_CONTROL_PLANE?: { validateOperation(grant: unknown): Promise<{ allowed: boolean }>; validateProjectionReceipt?(receipt: unknown): Promise<{ allowed: boolean }>; candidateProjectionCapabilities?(): Promise<unknown> };
   SUPABASE_URL: string;
