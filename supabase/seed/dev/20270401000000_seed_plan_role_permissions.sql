@@ -17,8 +17,13 @@
 --     key or an unknown role raises an exception naming it. Nothing is skipped
 --     silently (a silent skip is what left QA with an empty table).
 --   * All-or-nothing: a single DO block, so any exception rolls back every insert.
+--   * Scope: every published revision, not only current ones, because
+--     subscriptions bind to a specific revision (subscriptions.plan_revision_id).
 --   * Fills gaps only: revisions that already have rows are never touched, so a
---     re-run cannot restore a row that was deliberately removed.
+--     re-run cannot restore a row removed from a revision that still has rows.
+--     A revision with zero rows is always treated as never seeded: the reader fails
+--     on zero rows (missing data), so emptying a revision is not a way to revoke
+--     access. Revoke by removing the specific rows instead.
 --   * Post-condition: fails if any published revision is still without rows.
 --   * Data only; safe to re-run. Apply to an existing database with
 --       npx supabase db query --remote=<ref> -f supabase/seed/<env>/20270401000000_seed_plan_role_permissions.sql
@@ -29,7 +34,8 @@ DO $seed$
 DECLARE
   problem text;
 BEGIN
-  -- 1. Shape: each revision still without rows needs a non-empty operationRoles object of arrays.
+  -- 1. Shape: each revision still without rows needs an operationRoles object of arrays
+  --    that grants at least one role (only-empty arrays would insert nothing).
   WITH pending AS (
     SELECT e.plan_id, e.revision_id,
            e.canonical_plan -> 'configuration' -> 'subscription_execution' -> 'operationRoles' AS roles
@@ -42,7 +48,9 @@ BEGIN
   WHERE jsonb_typeof(p.roles) IS DISTINCT FROM 'object'
      OR p.roles = '{}'::jsonb
      OR EXISTS (SELECT 1 FROM jsonb_each(CASE WHEN jsonb_typeof(p.roles) = 'object' THEN p.roles ELSE '{}'::jsonb END) op
-                WHERE jsonb_typeof(op.value) <> 'array');
+                WHERE jsonb_typeof(op.value) <> 'array')
+     OR NOT EXISTS (SELECT 1 FROM jsonb_each(CASE WHEN jsonb_typeof(p.roles) = 'object' THEN p.roles ELSE '{}'::jsonb END) op
+                    WHERE jsonb_typeof(op.value) = 'array' AND jsonb_array_length(op.value) > 0);
   IF problem IS NOT NULL THEN
     RAISE EXCEPTION 'operationRoles missing or malformed for published revisions (plan/revision): %', problem;
   END IF;
