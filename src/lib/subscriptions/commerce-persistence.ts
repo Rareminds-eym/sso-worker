@@ -109,7 +109,13 @@ export async function readSettledRetake(database: Database, settlementId: string
   return s;
 }
 export async function readRefundCancellation(database: Database, subscriptionId: string, productId: string, subject: CommerceSubject): Promise<boolean> {
-  const rows = await evidenceRows(database, 'subscription_commerce_refunds', `command->>subscription_id=eq.${uuid(subscriptionId, 'subscriptionId')}&command->>status=eq.processed&limit=1000`);
+  return refundCancellationFrom(await readRefundCancellationRows(database, subscriptionId), subscriptionId, productId, subject);
+}
+/** Fetch only; validate with `refundCancellationFrom`. */
+export function readRefundCancellationRows(database: Database, subscriptionId: string) {
+  return evidenceRows(database, 'subscription_commerce_refunds', `command->>subscription_id=eq.${uuid(subscriptionId, 'subscriptionId')}&command->>status=eq.processed&limit=1000`);
+}
+export function refundCancellationFrom(rows: Record<string, unknown>[], subscriptionId: string, productId: string, subject: CommerceSubject): boolean {
   return rows.some(row => {
     if (row.subscription_id !== subscriptionId || row.product_id !== productId || !same(row.subject, subject) || row.status !== 'processed') fail('Refund cancellation scope differs');
     return integer(Number(row.amount_minor), 'refund.amountMinor', 1) > 0;
@@ -118,7 +124,13 @@ export async function readRefundCancellation(database: Database, subscriptionId:
 
 /** Billing reservations fence new usage before an external refund can become uncertain. */
 export async function readSubscriptionCommerceFreeze(database: Database, subscriptionId: string, productId: string, subject: CommerceSubject): Promise<boolean> {
-  const rows = await evidenceRows(database, 'subscription_commerce_refund_freezes', `command->>subscription_id=eq.${uuid(subscriptionId, 'subscriptionId')}&limit=2`);
+  return commerceFreezeFrom(await readCommerceFreezeRows(database, subscriptionId), subscriptionId, productId, subject);
+}
+/** Fetch only; validate with `commerceFreezeFrom`. */
+export function readCommerceFreezeRows(database: Database, subscriptionId: string) {
+  return evidenceRows(database, 'subscription_commerce_refund_freezes', `command->>subscription_id=eq.${uuid(subscriptionId, 'subscriptionId')}&limit=2`);
+}
+export function commerceFreezeFrom(rows: Record<string, unknown>[], subscriptionId: string, productId: string, subject: CommerceSubject): boolean {
   if (rows.length > 2) fail('Refund usage freeze unavailable');
   for (const row of rows) if (row.subscription_id !== subscriptionId || row.product_id !== productId || !same(row.subject, subject)) fail('Refund usage freeze scope differs');
   return rows.length > 0;
