@@ -97,21 +97,23 @@ describe('subscription consumer discovery using production owner readers and iso
         id: subscription, planId: plan,
         productId: product, subject: state().subject, status: 'active', kind: 'initialized', revisionId: revision, version: 1,
         lifecycleOperations: ['cancel', 'reactivate']
-      }], nextCursor: subscription
+      }], nextCursor: null // A short page is the last page.
     });
     expect(io.rpc).toHaveBeenCalledWith('get_jwt_claims', { p_user_id: actor, p_org_id: organization });
     expect(io.query.mock.calls.some(([path]) => path.includes(`product_id=eq.${product}`) && path.includes(`organization_id.eq.${organization}`)
       && path.includes(`user_id.eq.${actor}`) && path.includes('limit=50'))).toBe(true);
   });
-  it('resolves the signed actor once for a multi-row discovery page', async () => {
-    const secondId = 'b0000000-0000-4000-8000-000000000002';
-    const second = { ...row, id: secondId };
-    listed = [row, second];
+  it.each([2, 49, 50])('resolves the signed actor once for a %i-row discovery page; only a full page continues', async count => {
+    listed = Array.from({ length: count }, (_, index) => ({ ...row, id: `b0000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}` }));
     const original = io.query.getMockImplementation()!;
-    io.query.mockImplementation(async (path: string) => path.startsWith('subscriptions?') && path.includes(`id=eq.${secondId}`) ? [second] : original(path));
+    io.query.mockImplementation(async (path: string) => {
+      const match = path.startsWith('subscriptions?') && !path.includes('&or=') && listed.find(item => path.includes(`id=eq.${item.id}`));
+      return match ? [match] : original(path);
+    });
     io.token.mockClear();
     const result = await listSubscriptionExecutions(env, 'verified-token', product);
-    expect(result.items).toHaveLength(2);
+    expect(result.items).toHaveLength(count);
+    expect(result.nextCursor).toBe(count === 50 ? listed[49].id : null);
     expect(io.token).toHaveBeenCalledTimes(1);
   });
   it('reports uninitialized own subscriptions without loading or fabricating lifecycle terms', async () => {
@@ -121,7 +123,7 @@ describe('subscription consumer discovery using production owner readers and iso
   });
   it('does not substitute a denied initialized row for a legacy subscription', async () => {
     roles = ['revoked_role'];
-    expect(await listSubscriptionExecutions(env, 'verified-token', product)).toMatchObject({ items: [], nextCursor: subscription });
+    expect(await listSubscriptionExecutions(env, 'verified-token', product)).toMatchObject({ items: [], nextCursor: null });
   });
   it('keeps outages visible instead of returning an empty list', async () => {
     event.configuration.subscription_lifecycle.version = 2;
@@ -138,7 +140,7 @@ describe('subscription consumer discovery using production owner readers and iso
     await expect(listSubscriptionExecutions(env, 'verified-token', product)).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
     expect(io.query.mock.calls.some(([path]) => path.startsWith('subscriptions?'))).toBe(false);
   });
-  it('rejects duplicate or backwards cursor data, but continues a short valid page', async () => {
+  it('rejects duplicate or backwards cursor data and ends at an empty page', async () => {
     listed = [row, row];
     await expect(listSubscriptionExecutions(env, 'verified-token', product)).rejects.toThrow('scope or cursor');
     listed = [row];
@@ -279,7 +281,8 @@ describe('bounded published catalog reads', () => {
     events.reverse(); drafts.reverse();
     const page = await listPublishedSubscriptionPlans(env, 'verified-token', product, definitions);
     expect(page.plans.map(item => item.plan.id)).toEqual(entries.map(item => item.pointer.plan_id));
-    expect(page.nextCursor).toBe(entries.at(-1)!.pointer.plan_id);
+    // Only a full page can have a successor.
+    expect(page.nextCursor).toBe(count === 50 ? entries.at(-1)!.pointer.plan_id : null);
     const paths = io.query.mock.calls.map(([path]) => String(path)).filter(path => path.startsWith('subscription_plan_'));
     expect(paths).toHaveLength(3);
     const eventQuery = new URL('https://isolated.invalid/' + paths[1]);
@@ -317,11 +320,11 @@ describe('bounded published catalog reads', () => {
     const page = await listPublishedSubscriptionPlans(env, 'verified-token', product, definitions);
     expect(page.plans.map(item => item.revisionId)).toEqual(entries.map(item => item.pointer.revision_id));
   });
-  it('continues filtered pages and terminates only at an empty pointer page', async () => {
-    const { entries } = catalogPage(2);
+  it('continues a full filtered page and terminates at a short pointer page', async () => {
+    const { entries } = catalogPage(50);
     organizationRows = [{ id: organization, metadata: { organization_type: 'company' } }];
     const page = await listPublishedSubscriptionPlans(env, 'verified-token', product, definitions);
-    expect(page.plans).toEqual([]); expect(page.nextCursor).toBe(entries[1].pointer.plan_id);
+    expect(page.plans).toEqual([]); expect(page.nextCursor).toBe(entries[49].pointer.plan_id);
     pointers = [];
     const calls = io.query.mock.calls.length;
     expect(await listPublishedSubscriptionPlans(env, 'verified-token', product, definitions, page.nextCursor)).toMatchObject({ plans: [], nextCursor: null });
