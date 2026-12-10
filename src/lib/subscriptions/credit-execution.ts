@@ -89,7 +89,6 @@ function equal(left: unknown, right: unknown): boolean {
   return Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => Object.hasOwn(b, k) && equal(a[k], b[k]));
 }
 
-/** Signed identity plus live canonical membership; no caller-supplied roles or actor. */
 /**
  * Reads run in parallel, but each result is used (and each failure surfaces) at the point the
  * sequential checks reach it, so a request gets the same answer as when the reads ran in turn.
@@ -99,6 +98,7 @@ function take<T>(result: PromiseSettledResult<T>): T {
   return result.value;
 }
 
+/** Signed identity plus live canonical membership; no caller-supplied roles or actor. */
 export async function readSubscriptionActor(env: Env, token: unknown) {
   return readLiveActor(await verifySubscriptionActorToken(env, token));
 }
@@ -138,12 +138,13 @@ export async function readSubscriptionExecution(env: Env, token: unknown, subscr
   const owner = readLiveActor(verified);
   // The subscription reads need only its id, so they start with the actor reads. An invalid id
   // starts nothing here; the owner read below rejects it after the actor checks, as before.
-  let reads: Promise<SubscriptionReads> | undefined;
-  try { reads = startSubscriptionReads(verified.database, uuid(subscriptionId, 'subscription.id')); } catch { reads = undefined; }
+  let id: string | undefined;
+  try { id = uuid(subscriptionId, 'subscription.id'); } catch { id = undefined; }
+  const reads = id === undefined ? undefined : startSubscriptionReads(verified.database, id);
   return readSubscriptionExecutionForOwner(await owner, subscriptionId, productId, operation, reads);
 }
 
-type SubscriptionReads = [PromiseSettledResult<unknown>, PromiseSettledResult<Record<string, unknown>[]>,
+type SubscriptionReads = [PromiseSettledResult<Record<string, unknown>[]>, PromiseSettledResult<Record<string, unknown>[]>,
   PromiseSettledResult<Record<string, unknown>[]>];
 /** Everything that needs only the subscription id: its row, refunds and refund freezes. Never rejects. */
 function startSubscriptionReads(database: Awaited<ReturnType<typeof readSubscriptionActor>>['database'], id: string) {
@@ -163,7 +164,7 @@ export async function readSubscriptionExecutionForOwner(
   const id = uuid(subscriptionId, 'subscription.id'), product = uuid(productId, 'product.id');
   const [rowsRead, refundsRead, freezesRead] = await (reads ?? startSubscriptionReads(owner.database, id));
   // One full row serves both the owner check and the lifecycle checks (formerly two reads).
-  const rows = take(rowsRead) as Record<string, unknown>[];
+  const rows = take(rowsRead);
   if (!Array.isArray(rows) || rows.length !== 1 || rows[0].id !== id || rows[0].product_id !== product) throw new SubscriptionExecutionDenied();
   const row = rows[0];
   const subject = row.is_organization_subscription === true
