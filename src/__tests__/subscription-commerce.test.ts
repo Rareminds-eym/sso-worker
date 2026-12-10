@@ -236,6 +236,12 @@ function fixture() {
       const o = args.p_order as { id: string }, q = quotes.get(identity.request.quoteId)!; q.provider_order_id = o.id;
       const result = { kind: 'order', operationId, quoteId: q.quote.id, order: o }; operations.set(operationId, { identity, receipt: result }); return result;
     }
+    if (name === 'void_issued_unpaid_subscription_commerce_order') {
+      const q = quotes.get(identity.request.quoteId)!;
+      const result = { kind: 'voided_unpaid', operationId, quoteId: q.quote.id, voidedAt: 1796886000000 };
+      q.provider_order_id = null; q.order_operation_id = null;
+      operations.set(operationId, { identity, receipt: result }); return result;
+    }
     if (name === 'void_unissued_subscription_commerce_order') {
       const o = operations.get(operationId)!, q = quotes.get(identity.request.quoteId)!;
       if (o.receipt !== null || q.provider_order_id !== null || Date.now() < q.quote.validUntil) throw new Error('Order already issued');
@@ -827,6 +833,35 @@ describe('operator captured-money recovery and checkout fence', () => {
       kind: 'order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(11),
     })).rejects.toMatchObject({ code: 'operation_pending' });
     expect(f.provider.createOrder).toHaveBeenCalledTimes(1);
+  });
+  it('voids an issued unpaid order and frees the slot for a fresh order', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(now); const f = fixture();
+    await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), baseRequest());
+    await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(8), {
+      kind: 'order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7),
+    });
+    vi.mocked(f.provider.getOrderPayments).mockResolvedValue({ items: [] });
+    const result = await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(8), {
+      kind: 'void_order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7),
+    });
+    expect(result).toMatchObject({ kind: 'voided_unpaid', operationId: id(8), quoteId: id(7) });
+    expect(f.quotes.get(id(7))!.provider_order_id).toBeNull();
+    // replaying the void returns the same receipt without another provider payment read
+    const replay = await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(8), {
+      kind: 'void_order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7),
+    });
+    expect(replay).toMatchObject({ kind: 'voided_unpaid', operationId: id(8) });
+  });
+  it('refuses to void when the provider shows a captured payment', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(now); const f = fixture();
+    await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), baseRequest());
+    await executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(8), {
+      kind: 'order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7),
+    });
+    await expect(executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(8), {
+      kind: 'void_order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7),
+    })).rejects.toMatchObject({ code: 'state_changed' });
+    expect(f.quotes.get(id(7))!.provider_order_id).toBe('order_test123');
   });
   it('settles the payment matching its own capture when a quote has two captures', async () => {
     vi.useFakeTimers(); vi.setSystemTime(now); const f = fixture();

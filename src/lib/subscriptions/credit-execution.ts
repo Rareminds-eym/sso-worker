@@ -25,7 +25,7 @@ export async function executeSubscriptionCommerce(env: Env, token: unknown, prod
   const request = parseCommerceRequest(input), product = uuid(productId, 'commerce.productId');
   if (request.kind !== 'activate' && !env.PAYMENT_WORKER) throw new Error('Subscription payment owner unavailable');
   if (request.expectedVersion !== 0) {
-    const context = await readSubscriptionExecution(env, token, request.subscriptionId, product, `commerce_${request.kind === 'checkout' ? 'order' : request.kind}`);
+    const context = await readSubscriptionExecution(env, token, request.subscriptionId, product, `commerce_${request.kind === 'checkout' || request.kind === 'void_order' ? 'order' : request.kind}`);
     // Refund confirmation reads provider evidence for billing reconciliation after access revocation.
     if ((context.refundedCancellation || context.commerceFrozen) && request.kind !== 'refund_confirm') throw new SubscriptionExecutionDenied();
     const receipt = await executeCommerce(context.database, env.PAYMENT_WORKER,
