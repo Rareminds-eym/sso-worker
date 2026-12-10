@@ -6,7 +6,7 @@ import { checkEmailThrottle } from "../lib/email-throttle";
 import { generateRefreshToken, hashPassword, hashToken } from "../lib/hash";
 import { signAccessToken, verifyAccessToken } from "../lib/jwt";
 import { resolveEffectivePermissions, resolveEffectiveRoles } from "../lib/roles";
-import { normalizeMetadata } from './public-identity-metadata';
+import { normalizeMetadata, toWireIdentity } from './public-identity-metadata';
 import { publishSyncEvent } from "../lib/sync-queue";
 import { resolveAppUrl, validateEmail, validatePassword } from "../lib/validate";
 import { performForgotPassword, performResetPassword } from "../routes/password-reset";
@@ -131,7 +131,7 @@ async function issueSession(
     });
     // Sign with raw authoritative metadata above, sanitize only the browser DTO.
     return { accessToken, refreshToken, remainingLifetimeSeconds: SESSION_TTL_MS / 1000,
-        identity: { ...identity, userMetadata: normalizeMetadata(user.user_metadata ?? undefined) } };
+        identity: toWireIdentity({ ...identity, userMetadata: normalizeMetadata(user.user_metadata ?? undefined) }) };
 }
 
 interface UserRow {
@@ -243,7 +243,7 @@ async function getIdentity(
         );
         if (!user) throw new WorkflowError("not_found");
         const identity = await loadIdentity(database, user, caller.org_id);
-        const data = { ...identity, userMetadata: normalizeMetadata(user.user_metadata ?? undefined) };
+        const data = toWireIdentity({ ...identity, userMetadata: normalizeMetadata(user.user_metadata ?? undefined) });
         return { kind: "succeeded", correlationId: input.correlationId, data };
     } catch (error) { return workflowFailure(input, error); }
 }

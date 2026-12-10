@@ -3,7 +3,7 @@ import { db, type DbClient } from "../lib/db";
 import { generateRefreshToken, hashPassword, hashToken } from "../lib/hash";
 import { exportPemAsJwk, getPublicJWK, signAccessToken, verifyAccessToken } from "../lib/jwt";
 import { endpointRateLimit } from "../lib/rate-limit";
-import { resolveEffectivePermissions, resolveEffectiveRoles } from "../lib/roles";
+import { resolveEffectiveRoles } from "../lib/roles";
 import { normalizeMetadata } from './public-identity-metadata';
 import { rotateRefreshToken, type RotationOutcome } from "../lib/session-rotation";
 import { performLogin } from "../routes/login";
@@ -395,13 +395,14 @@ async function loadIdentity(database: DbClient, userId: string, orgId: string | 
 
     const roles = resolveEffectiveRoles({ claims });
 
+    // Wire identity omits permissions (see toWireIdentity): published
+    // auth-client builds reject unknown identity keys.
     return {
         subject: user.id,
         email: user.email,
         organizationId: (orgId && orgId.length > 0) ? orgId : PLATFORM_ORG_ID,
         roles,
         products: claims.products,
-        permissions: resolveEffectivePermissions({ claims }),
         membershipStatus: claims.membership_status,
         emailVerified: user.is_email_verified,
         userMetadata: normalizeMetadata(user.user_metadata),
