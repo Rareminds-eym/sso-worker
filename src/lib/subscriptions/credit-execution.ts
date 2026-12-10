@@ -93,7 +93,7 @@ function equal(left: unknown, right: unknown): boolean {
  * Reads run in parallel, but each result is used (and each failure surfaces) at the point the
  * sequential checks reach it, so a request gets the same answer as when the reads ran in turn.
  */
-function take<T>(result: PromiseSettledResult<T>): T {
+export function take<T>(result: PromiseSettledResult<T>): T {
   if (result.status === 'rejected') throw result.reason;
   return result.value;
 }
@@ -104,7 +104,7 @@ export async function readSubscriptionActor(env: Env, token: unknown) {
 }
 
 /** Local token checks only (no IO). */
-async function verifySubscriptionActorToken(env: Env, token: unknown) {
+export async function verifySubscriptionActorToken(env: Env, token: unknown) {
   if (typeof token !== 'string' || !token) throw new SubscriptionExecutionDenied();
   let claims;
   try { claims = await verifyAccessToken(token, env); }
@@ -116,7 +116,7 @@ async function verifySubscriptionActorToken(env: Env, token: unknown) {
 }
 
 /** The user row and live claims, read together. */
-async function readLiveActor({ database, actorId, orgId }: Awaited<ReturnType<typeof verifySubscriptionActorToken>>) {
+export async function readLiveActor({ database, actorId, orgId }: Awaited<ReturnType<typeof verifySubscriptionActorToken>>) {
   const [usersRead, claimsRead] = await Promise.allSettled([
     database.query<Record<string, unknown>>(
       `users?select=id,is_blocked,is_email_verified,user_metadata&id=eq.${actorId}&limit=2`, undefined, 'json-array'),
@@ -141,15 +141,37 @@ export async function readSubscriptionExecution(env: Env, token: unknown, subscr
   let id: string | undefined;
   try { id = uuid(subscriptionId, 'subscription.id'); } catch { id = undefined; }
   const reads = id === undefined ? undefined : startSubscriptionReads(verified.database, id);
-  return readSubscriptionExecutionForOwner(await owner, subscriptionId, productId, operation, reads);
+  return readSubscriptionExecutionForOwner(await owner, subscriptionId, productId, operation, { reads });
 }
 
-type SubscriptionReads = [PromiseSettledResult<Record<string, unknown>[]>, PromiseSettledResult<Record<string, unknown>[]>,
+export type SubscriptionReads = [PromiseSettledResult<Record<string, unknown>[]>, PromiseSettledResult<Record<string, unknown>[]>,
   PromiseSettledResult<Record<string, unknown>[]>];
 /** Everything that needs only the subscription id: its row, refunds and refund freezes. Never rejects. */
-function startSubscriptionReads(database: Awaited<ReturnType<typeof readSubscriptionActor>>['database'], id: string) {
+export function startSubscriptionReads(database: Awaited<ReturnType<typeof readSubscriptionActor>>['database'], id: string) {
   return Promise.allSettled([readSubscriptionLifecycleRows(database, id), readRefundCancellationRows(database, id),
     readCommerceFreezeRows(database, id)]) as Promise<SubscriptionReads>;
+}
+
+export type PublicationReads = [PromiseSettledResult<Record<string, unknown>[]>,
+  PromiseSettledResult<{ permission_key: string; role_id: { name: string } }[]>];
+/** Everything that needs only the plan revision: its publication event and role permissions. Never rejects. */
+export function startPublicationReads(database: Awaited<ReturnType<typeof readSubscriptionActor>>['database'],
+  revision: { planId: string; revisionId: string }) {
+  return Promise.allSettled([
+    readPublicationRows(database, revision),
+    database.query<{ permission_key: string; role_id: { name: string } }>(
+      'plan_role_permissions?select=permission_key,role_id(name)'
+      + `&plan_id=eq.${revision.planId}&revision_id=eq.${revision.revisionId}&limit=200`, undefined, 'json-array'),
+  ]) as Promise<PublicationReads>;
+}
+
+/**
+ * Reads a caller may start early. `publication` is used only if its plan revision matches the
+ * subscription row; otherwise the revision is read after the row checks, as without a prefetch.
+ */
+export interface SubscriptionPrefetch {
+  reads?: Promise<SubscriptionReads>;
+  publication?: { planId: string; revisionId: string; reads: Promise<PublicationReads> };
 }
 
 /**
@@ -160,9 +182,9 @@ function startSubscriptionReads(database: Awaited<ReturnType<typeof readSubscrip
  */
 export async function readSubscriptionExecutionForOwner(
   owner: Awaited<ReturnType<typeof readSubscriptionActor>>, subscriptionId: unknown, productId: unknown,
-  operation: string = 'read', reads?: Promise<SubscriptionReads>) {
+  operation: string = 'read', prefetch: SubscriptionPrefetch = {}) {
   const id = uuid(subscriptionId, 'subscription.id'), product = uuid(productId, 'product.id');
-  const [rowsRead, refundsRead, freezesRead] = await (reads ?? startSubscriptionReads(owner.database, id));
+  const [rowsRead, refundsRead, freezesRead] = await (prefetch.reads ?? startSubscriptionReads(owner.database, id));
   // One full row serves both the owner check and the lifecycle checks (formerly two reads).
   const rows = take(rowsRead);
   if (!Array.isArray(rows) || rows.length !== 1 || rows[0].id !== id || rows[0].product_id !== product) throw new SubscriptionExecutionDenied();
@@ -174,12 +196,9 @@ export async function readSubscriptionExecutionForOwner(
     || (subject.kind === 'organization' && subject.id !== owner.orgId)) throw new SubscriptionExecutionDenied();
   const lifecycle = subscriptionLifecycleFrom(rows, id, product, subject);
   // The publication event and the role permissions need only the plan revision; read both together.
-  const [eventsRead, permissionsRead] = await Promise.allSettled([
-    readPublicationRows(owner.database, lifecycle.state),
-    owner.database.query<{ permission_key: string; role_id: { name: string } }>(
-      'plan_role_permissions?select=permission_key,role_id(name)'
-      + `&plan_id=eq.${lifecycle.state.planId}&revision_id=eq.${lifecycle.state.revisionId}&limit=200`, undefined, 'json-array'),
-  ]);
+  const early = prefetch.publication;
+  const [eventsRead, permissionsRead] = await (early && early.planId === lifecycle.state.planId && early.revisionId === lifecycle.state.revisionId
+    ? early.reads : startPublicationReads(owner.database, lifecycle.state));
   const events = take(eventsRead) as Record<string, unknown>[];
   const stored = verifyLifecyclePublication(lifecycle, events);
   const { state, policy } = stored;
