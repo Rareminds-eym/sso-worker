@@ -295,7 +295,7 @@ export async function executeSubscriptionCommerce(database: Database, provider: 
     if (quote.stateVersion !== request.expectedVersion || quote.expectedRevisionId !== request.expectedRevisionId) reject('state_changed', 'Checkout quote state differs');
     if (prior[0].receipt === null) return recoverUnrecordedOrder(database, provider, original, quote, row, operationId);
     const voided = prior[0].receipt as { kind?: unknown; operationId?: unknown; quoteId?: unknown };
-    if (voided.kind === 'not_issued') {
+    if (voided.kind === 'not_issued' || voided.kind === 'voided_unpaid') {
       if (voided.operationId !== operationId || voided.quoteId !== quoteId) reject('order_unavailable', 'Retained order scope differs');
       return { kind: 'checkout', status: 'not_issued', operationId, quoteId };
     }
@@ -313,11 +313,64 @@ export async function executeSubscriptionCommerce(database: Database, provider: 
     const status = inspectCommerceCheckout(quote, order, await provider.getOrderPayments(orderId), Date.now());
     return { kind: 'checkout', status, issued: { ...issued, order } };
   }
+  if (request.kind === 'void_order') {
+    // Abandon an issued but unpaid order so a fresh checkout can proceed
+    // before quote expiry. Only the retained order reservation identity may
+    // void, and only with zero captured payments and no settlement/capture
+    // evidence (rechecked under lock by the DB function).
+    if (!provider) throw new CatalogPersistenceError('Subscription payment owner unavailable');
+    const quoteId = uuid(request.quoteId, 'commerce.quoteId');
+    const quoteRows = await evidenceRows(database, 'subscription_commerce_quotes', `command->>id=eq.${quoteId}&limit=2`);
+    if (quoteRows.length !== 1) fail('Commerce evidence must resolve exactly once');
+    const row = quoteRows[0];
+    const quote = scopedQuote(row.quote, actor, request.subscriptionId, productId);
+    if (quote.stateVersion !== request.expectedVersion || quote.expectedRevisionId !== request.expectedRevisionId) reject('state_changed', 'Commerce quote state differs');
+    const priorByOperation = await evidenceRows(database, 'subscription_commerce_operations', `operation_id=eq.${operationId}&limit=2`);
+    if (priorByOperation.length === 1 && (priorByOperation[0].receipt as { kind?: unknown } | null)?.kind === 'voided_unpaid') {
+      return priorByOperation[0].receipt;
+    }
+    const orderOperationId = typeof row.order_operation_id === 'string' ? row.order_operation_id : null;
+    if (!orderOperationId || operationId !== orderOperationId) reject('order_unavailable', 'Retained order unavailable');
+    const priorOrder = await evidenceRows(database, 'subscription_commerce_operations', `operation_id=eq.${orderOperationId}&limit=2`);
+    if (priorOrder.length !== 1) fail('Retained order reservation unavailable');
+    const originalIdentity = priorOrder[0].identity as Record<string, unknown> | undefined;
+    if (!originalIdentity || (originalIdentity.request as Record<string, unknown> | undefined)?.kind !== 'order') reject('order_unavailable', 'Retained order scope differs');
+    if (priorOrder[0].receipt === null) {
+      const recovered = await recoverUnrecordedOrder(database, provider, originalIdentity!, quote, row, operationId) as unknown as { kind: string; status?: string };
+      if (recovered.kind === 'checkout' && recovered.status === 'not_issued') {
+        return { kind: 'voided_unpaid', operationId, quoteId, voidedAt: Date.now() };
+      }
+      if (!(recovered.kind === 'checkout' && recovered.status === 'expired')) return recovered as never;
+      const refreshed = await evidenceRows(database, 'subscription_commerce_quotes', `command->>id=eq.${quoteId}&limit=2`);
+      if (refreshed.length !== 1) fail('Commerce evidence must resolve exactly once');
+      Object.assign(row, refreshed[0]);
+    } else {
+      const receipt = priorOrder[0].receipt as { kind?: unknown };
+      if (receipt.kind === 'voided_unpaid') return priorOrder[0].receipt;
+      if (receipt.kind === 'not_issued') return { kind: 'voided_unpaid', operationId, quoteId, voidedAt: Date.now() };
+      if (receipt.kind !== 'order') reject('order_unavailable', 'Retained order reservation differs');
+    }
+    if (row.provider_order_id === null) reject('operation_pending', 'Commerce operation is pending; reconcile provider evidence before another mutation');
+    const orderId = text(row.provider_order_id, 'commerce.orderId');
+    const payments = await provider.getOrderPayments(orderId) as { items?: unknown };
+    const captured = Array.isArray(payments.items) && payments.items.some(item => {
+      const p = item as { status?: string; captured?: boolean };
+      return p.status === 'captured' || p.captured === true;
+    });
+    if (captured) reject('state_changed', 'Payment already captured; settle or refund instead');
+    if ((await retainedCaptures(database, quote)).length) reject('state_changed', 'Payment already captured; settle or refund instead');
+    const settled = await evidenceRows(database, 'subscription_commerce_settlements', `command->>quote_id=eq.${quoteId}&limit=1`);
+    if (settled.length) reject('state_changed', 'Quote already settled');
+    const result = record(await database.rpc('void_issued_unpaid_subscription_commerce_order', { p_identity: originalIdentity! }),
+      'commerce.voided', ['kind', 'operationId', 'quoteId', 'voidedAt']);
+    if (result.kind !== 'voided_unpaid' || result.operationId !== operationId || result.quoteId !== quoteId) fail('Void acknowledgement differs');
+    return result;
+  }
   if (prior.length) {
     if (!same(prior[0].identity, identity)) reject('operation_conflict', 'Commerce operation replay conflicts');
     if (prior[0].receipt !== null) {
       const receipt = prior[0].receipt as { kind?: unknown; settlement?: { purpose?: string } };
-      if (receipt.kind === 'not_issued') reject('checkout_released', 'This checkout was closed without a payment order');
+      if (receipt.kind === 'not_issued' || receipt.kind === 'voided_unpaid') reject('checkout_released', 'This checkout was closed without a payment order');
       if (request.kind === 'settle' && ['upgrade', 'renew'].includes(receipt.settlement?.purpose ?? '')) {
         const rows = await evidenceRows(database, 'subscription_lifecycle_operations', `operation_id=eq.${operationId}&limit=2`);
         if (rows.length !== 1 || rows[0].operation_id !== operationId || rows[0].transaction_id !== operationId) fail('Payment activation is incomplete; retain payment references for recovery');

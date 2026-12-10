@@ -198,7 +198,7 @@ export function calculateCommerceRefund(input: { paidMinor: number; usageMinor: 
 
 /** Strict references-only API. Price, roles, actor and policy are never request authority. */
 export interface CommerceRequest {
-  kind: 'activate' | 'quote' | 'order' | 'checkout' | 'settle' | 'refund' | 'refund_confirm'; subscriptionId: string; subject: CommerceSubject;
+  kind: 'activate' | 'quote' | 'order' | 'checkout' | 'settle' | 'refund' | 'refund_confirm' | 'void_order'; subscriptionId: string; subject: CommerceSubject;
   expectedVersion: number; expectedRevisionId: string;
   purpose?: unknown; revisionId?: unknown; priceId?: unknown; referenceId?: unknown; quoteId?: unknown; paymentId?: unknown; reconcile?: unknown; settlementId?: unknown; refundId?: unknown; contractId?: unknown;
   /**
@@ -212,12 +212,12 @@ export interface CommerceRequest {
 }
 export function parseCommerceRequest(value: unknown): CommerceRequest {
   const r = record(value, 'commerce.request', ['kind', 'subscriptionId', 'subject', 'expectedVersion', 'expectedRevisionId', 'purpose', 'revisionId', 'priceId', 'referenceId', 'quoteId', 'paymentId', 'reconcile', 'settlementId', 'refundId', 'contractId', 'priceAdjustmentMinor']);
-  const kind = choice(r.kind, 'commerce.kind', ['activate', 'quote', 'order', 'checkout', 'settle', 'refund', 'refund_confirm']);
+  const kind = choice(r.kind, 'commerce.kind', ['activate', 'quote', 'order', 'checkout', 'settle', 'refund', 'refund_confirm', 'void_order']);
   const s = record(r.subject, 'commerce.subject', ['kind', 'id']);
   const common = { kind, subscriptionId: uuid(r.subscriptionId, 'commerce.subscriptionId'), subject: { kind: choice(s.kind, 'commerce.subject.kind', ['user', 'organization']), id: uuid(s.id, 'commerce.subject.id') }, expectedVersion: integer(r.expectedVersion, 'commerce.expectedVersion'), expectedRevisionId: uuid(r.expectedRevisionId, 'commerce.expectedRevisionId') };
   if (common.expectedVersion === 0 && (kind === 'refund' || kind === 'refund_confirm' || (kind === 'quote' && r.purpose !== 'purchase'))) invalid('commerce.expectedVersion', 'zero version applies only to a new purchase quote/order/settlement');
   if (kind === 'activate' && common.expectedVersion !== 0) invalid('commerce.expectedVersion', 'activation requires uninitialized subscription');
-  const allowed = kind === 'activate' ? ['contractId'] : kind === 'quote' ? ['purpose', 'revisionId', 'priceId', 'referenceId', 'priceAdjustmentMinor'] : kind === 'order' || kind === 'checkout' ? ['quoteId'] : kind === 'settle' ? ['quoteId', 'paymentId', 'reconcile'] : kind === 'refund' ? ['settlementId'] : ['settlementId', 'refundId'];
+  const allowed = kind === 'activate' ? ['contractId'] : kind === 'quote' ? ['purpose', 'revisionId', 'priceId', 'referenceId', 'priceAdjustmentMinor'] : kind === 'order' || kind === 'checkout' || kind === 'void_order' ? ['quoteId'] : kind === 'settle' ? ['quoteId', 'paymentId', 'reconcile'] : kind === 'refund' ? ['settlementId'] : ['settlementId', 'refundId'];
   for (const k of Object.keys(r)) if (!['kind', 'subscriptionId', 'subject', 'expectedVersion', 'expectedRevisionId', ...allowed].includes(k)) invalid('commerce.request', 'field not applicable');
   if (kind === 'settle' && (r.reconcile === true ? Object.hasOwn(r, 'paymentId') : Object.hasOwn(r, 'reconcile') || typeof r.paymentId !== 'string' || !/^pay_[A-Za-z0-9]+$/.test(r.paymentId))) invalid('commerce.settlement', 'explicit payment reference or reconciliation required exclusively');
   if (kind === 'activate') uuid(r.contractId, 'commerce.contractId');
