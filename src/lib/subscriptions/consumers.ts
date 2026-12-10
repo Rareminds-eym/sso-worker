@@ -29,6 +29,10 @@ export function validatePresentationCopy(value: unknown, path: string): Presenta
 }
 
 const PAGE_SIZE = 50; // Operational response budget, not a commercial limit.
+// A page shorter than PAGE_SIZE is the last one: PostgREST's row cap (max_rows, 1000 by
+// default) is far above PAGE_SIZE, so it never shortens a page. Returning null there saves
+// readers a request for an empty page. Keep PAGE_SIZE below the project's max_rows.
+const nextCursorAfter = (rowCount: number, last: string | null) => rowCount === PAGE_SIZE ? last : null;
 const lifecycleOperations = ['upgrade', 'renew', 'downgrade', 'cancel', 'expire', 'payment_failed', 'suspend', 'reactivate'] as const;
 const statuses = ['active', 'pending', 'paused', 'cancelled', 'expired', 'grace_period'] as const;
 function cursorValue(value: unknown): string | null {
@@ -94,8 +98,7 @@ export async function listSubscriptionExecutions(env: Env, token: unknown, produ
       if (!(error instanceof SubscriptionExecutionDenied)) throw error;
     }
   }
-  // A short page may be a PostgREST row cap; continue until an actual empty page.
-  return { schemaVersion: 1 as const, actorId: owner.actorId, productId: product, items, nextCursor: rows.length ? last : null };
+  return { schemaVersion: 1 as const, actorId: owner.actorId, productId: product, items, nextCursor: nextCursorAfter(rows.length, last) };
 }
 
 /** Published display terms only; no raw configuration, authorization grant or checkout quote. */
@@ -222,7 +225,7 @@ async function readPublishedPage(database: DbClient, product: string, features: 
     } : basePresentation;
     plans.push({ ...terms, prices, revisionId, presentation });
   }
-  return { tax: { kind: tax.kind, rateBasisPoints: tax.rateBasisPoints, priceDisplay: tax.priceDisplay }, plans, nextCursor: rows.length ? last : null };
+  return { tax: { kind: tax.kind, rateBasisPoints: tax.rateBasisPoints, priceDisplay: tax.priceDisplay }, plans, nextCursor: nextCursorAfter(rows.length, last) };
 }
 
 export async function listPublishedSubscriptionPlans(env: Env, token: unknown, productId: unknown, features: unknown, cursor?: unknown,
