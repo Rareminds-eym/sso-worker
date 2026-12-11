@@ -5,8 +5,8 @@ import { inviteEmail, logEmailFailure, sendEmailWithStatus, type EmailStatus } f
 import { checkEmailThrottle } from "../lib/email-throttle";
 import { generateRefreshToken, hashPassword, hashToken } from "../lib/hash";
 import { signAccessToken, verifyAccessToken } from "../lib/jwt";
-import { resolveEffectiveRoles } from "../lib/roles";
-import { normalizeMetadata } from './public-identity-metadata';
+import { resolveEffectivePermissions, resolveEffectiveRoles } from "../lib/roles";
+import { normalizeMetadata, toWireIdentity } from './public-identity-metadata';
 import { publishSyncEvent } from "../lib/sync-queue";
 import { resolveAppUrl, validateEmail, validatePassword } from "../lib/validate";
 import { performForgotPassword, performResetPassword } from "../routes/password-reset";
@@ -131,7 +131,7 @@ async function issueSession(
     });
     // Sign with raw authoritative metadata above, sanitize only the browser DTO.
     return { accessToken, refreshToken, remainingLifetimeSeconds: SESSION_TTL_MS / 1000,
-        identity: { ...identity, userMetadata: normalizeMetadata(user.user_metadata ?? undefined) } };
+        identity: toWireIdentity({ ...identity, userMetadata: normalizeMetadata(user.user_metadata ?? undefined) }) };
 }
 
 interface UserRow {
@@ -145,15 +145,13 @@ async function loadIdentity(database: DbClient, user: UserRow, orgId: string): P
     if (!Array.isArray(claims.roles) || !Array.isArray(claims.products)) {
         throw new Error("Invalid authoritative claims");
     }
-    const roles = resolveEffectiveRoles({
-        claims,
-        userMetadata: user.user_metadata,
-        fallbackRole: "learner",
-    });
+    const roles = resolveEffectiveRoles({ claims });
 
     return {
         subject: user.id, email: user.email, organizationId: (orgId && orgId.length > 0) ? orgId : PLATFORM_ORG_ID,
-        roles, products: claims.products, membershipStatus: claims.membership_status,
+        roles, products: claims.products,
+        permissions: resolveEffectivePermissions({ claims }),
+        membershipStatus: claims.membership_status,
         emailVerified: user.is_email_verified,
         userMetadata: (user.user_metadata ?? {}) as RpcIdentity["userMetadata"],
     };
@@ -163,6 +161,7 @@ function toAccessPayload(identity: RpcIdentity): AccessTokenPayload {
     return {
         sub: identity.subject, email: identity.email, org_id: identity.organizationId,
         roles: [...identity.roles], products: [...identity.products],
+        permissions: identity.permissions ? [...identity.permissions] : [],
         membership_status: identity.membershipStatus, is_email_verified: identity.emailVerified,
         user_metadata: identity.userMetadata ? { ...identity.userMetadata } : {},
     };
@@ -244,7 +243,7 @@ async function getIdentity(
         );
         if (!user) throw new WorkflowError("not_found");
         const identity = await loadIdentity(database, user, caller.org_id);
-        const data = { ...identity, userMetadata: normalizeMetadata(user.user_metadata ?? undefined) };
+        const data = toWireIdentity({ ...identity, userMetadata: normalizeMetadata(user.user_metadata ?? undefined) });
         return { kind: "succeeded", correlationId: input.correlationId, data };
     } catch (error) { return workflowFailure(input, error); }
 }

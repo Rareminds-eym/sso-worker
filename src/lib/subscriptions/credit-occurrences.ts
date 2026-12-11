@@ -122,10 +122,11 @@ export async function prepareIncludedCreditOccurrence(
   if (recipient.kind !== rule.recipient) invalid('occurrence.recipient.kind', 'recipient does not match the rule');
   if (rule.quantity.kind !== 'finite') invalid('occurrence.quantity', 'negotiated quantity must be resolved before allocation');
   const activatedAt = instant(input.activatedAt, 'occurrence.activatedAt');
-  const subscriptionEndsAt = instant(input.subscriptionEndsAt, 'occurrence.subscriptionEndsAt');
+  const subscriptionEndsAt = input.subscriptionEndsAt === null ? null : instant(input.subscriptionEndsAt, 'occurrence.subscriptionEndsAt');
   const periodStartsAt = instant(input.periodStartsAt, 'occurrence.periodStartsAt');
-  const periodEndsAt = instant(input.periodEndsAt, 'occurrence.periodEndsAt');
-  if (!(activatedAt <= periodStartsAt && periodStartsAt < periodEndsAt && periodEndsAt <= subscriptionEndsAt)) {
+  const periodEndsAt = input.periodEndsAt === null ? null : instant(input.periodEndsAt, 'occurrence.periodEndsAt');
+  if (periodStartsAt < activatedAt || (subscriptionEndsAt === null) !== (periodEndsAt === null)
+    || (subscriptionEndsAt !== null && periodEndsAt !== null && (periodStartsAt >= periodEndsAt || periodEndsAt > subscriptionEndsAt))) {
     invalid('occurrence', 'expected nonempty subscription period within the activated subscription');
   }
   const index = integer(input.occurrenceIndex, 'occurrence.occurrenceIndex');
@@ -138,23 +139,31 @@ export async function prepareIncludedCreditOccurrence(
     return definition;
   }
   let startsAt: number, endsAt: number, occurrenceKey: string | number;
-  if (rule.cadence.kind === 'monthly') {
+  if (rule.cadence.kind === 'monthly' || rule.cadence.kind === 'yearly') {
     const policy = timePolicy(rule.cadence.timePolicyId), dates = calendar(policy);
-    const firstDay = policy.monthlyAnchor === 'calendar_month_start';
-    startsAt = index === 0 ? activatedAt : dates.month(activatedAt, index, firstDay);
-    endsAt = Math.min(dates.month(activatedAt, index + 1, firstDay), subscriptionEndsAt);
-    occurrenceKey = index;
+    const months = rule.cadence.kind === 'yearly' ? 12 : 1;
+    const firstDay = months === 1 && policy.monthlyAnchor === 'calendar_month_start';
+    startsAt = index === 0 ? activatedAt : dates.month(activatedAt, index * months, firstDay);
+    const nextStart = dates.month(activatedAt, (index + 1) * months, firstDay);
+    endsAt = subscriptionEndsAt === null ? nextStart : Math.min(nextStart, subscriptionEndsAt);
+    // Retain existing monthly identities; a yearly rule occupies its own namespace.
+    occurrenceKey = months === 1 ? index : `yearly:${index}`;
   } else {
-    if (index !== 0) invalid('occurrence.occurrenceIndex', 'only monthly cadence accepts a nonzero index');
+    if (index !== 0) invalid('occurrence.occurrenceIndex', 'only calendar cadence accepts a nonzero index');
     if (rule.cadence.kind === 'purchase') invalid('occurrence', 'included credits cannot use purchase cadence');
+    if (subscriptionEndsAt === null || periodEndsAt === null) invalid('occurrence', 'non-monthly allocation requires a finite subscription period');
     startsAt = rule.cadence.kind === 'activation' ? activatedAt : periodStartsAt;
     endsAt = rule.cadence.kind === 'activation' ? subscriptionEndsAt : periodEndsAt;
     occurrenceKey = rule.cadence.kind === 'activation' ? 'activation' : periodStartsAt;
   }
   if (startsAt >= endsAt) invalid('occurrence.occurrenceIndex', 'occurrence falls outside the subscription');
-  const expiresAt = rule.expiry.kind === 'after_months'
-    ? calendar(timePolicy(rule.expiry.timePolicyId)).month(startsAt, rule.expiry.months)
-    : rule.expiry.kind === 'subscription_end' ? subscriptionEndsAt : endsAt;
+  let expiresAt = endsAt;
+  if (rule.expiry.kind === 'subscription_end') {
+    if (subscriptionEndsAt === null) invalid('occurrence.expiry', 'subscription-end expiry requires a finite subscription end');
+    expiresAt = subscriptionEndsAt;
+  } else if (rule.expiry.kind === 'after_months') {
+    expiresAt = calendar(timePolicy(rule.expiry.timePolicyId)).month(startsAt, rule.expiry.months);
+  }
   if (expiresAt <= startsAt) invalid('occurrence.expiry', 'expiry must follow allocation start');
   const identity = JSON.stringify([1, productId, planId, revisionId, subscriptionId, bundle.includedCredits.id,
     rule.id, recipient.kind, recipient.id, occurrenceKey]);
@@ -184,23 +193,26 @@ export async function prepareIncludedCreditRefresh(
   // deciding whether any occurrence is currently due.
   const first = await prepareIncludedCreditOccurrence(bundle, registry, { ...terms, occurrenceIndex: 0 }, timePoliciesValue);
   const rule = bundle.includedCredits.rules.find(value => value.id === first.ruleId)!;
-  if (now < instant(input.activatedAt, 'refresh.activatedAt')) invalid('refresh.now', 'refresh precedes activation');
-  if (rule.cadence.kind !== 'monthly' && cursor !== 0) invalid('refresh.cursor', 'nonrecurring rule requires initial cursor');
+  const activatedAt = instant(input.activatedAt, 'refresh.activatedAt');
+  const subscriptionEndsAt = input.subscriptionEndsAt === null ? null : instant(input.subscriptionEndsAt, 'refresh.subscriptionEndsAt');
+  if (now < activatedAt) invalid('refresh.now', 'refresh precedes activation');
   const definitions = validateCreditTimePolicies(timePoliciesValue);
   const cadence = rule.cadence;
-  const monthlyPolicy = cadence.kind === 'monthly'
+  const calendarPolicy = cadence.kind === 'monthly' || cadence.kind === 'yearly'
     ? definitions.find(value => value.id === cadence.timePolicyId) : undefined;
-  const dates = monthlyPolicy ? calendar(monthlyPolicy) : null;
+  const dates = calendarPolicy ? calendar(calendarPolicy) : null;
+  if (!dates && cursor !== 0) invalid('refresh.cursor', 'nonrecurring rule requires initial cursor');
+  const months = cadence.kind === 'yearly' ? 12 : 1;
+  const firstDay = cadence.kind === 'monthly' && calendarPolicy?.monthlyAnchor === 'calendar_month_start';
   const occurrences: IncludedCreditOccurrence[] = [];
   let index = cursor, nextCursor: number | null = null;
   for (let scanned = 0; scanned < REFRESH_SCAN_LIMIT; scanned++) {
-    const startsAt = rule.cadence.kind !== 'monthly' || index === 0 ? first.startsAt
-      : dates!.month(instant(input.activatedAt, 'refresh.activatedAt'), index, monthlyPolicy!.monthlyAnchor === 'calendar_month_start');
-    if (startsAt > now || startsAt >= instant(input.subscriptionEndsAt, 'refresh.subscriptionEndsAt')) break;
+    const startsAt = !dates || index === 0 ? first.startsAt : dates.month(activatedAt, index * months, firstDay);
+    if (startsAt > now || (subscriptionEndsAt !== null && startsAt >= subscriptionEndsAt)) break;
     const occurrence = index === 0 ? first : await prepareIncludedCreditOccurrence(bundle, registry,
       { ...terms, occurrenceIndex: index }, definitions);
     if (occurrence.expiresAt > now) occurrences.push(occurrence);
-    if (rule.cadence.kind !== 'monthly') break;
+    if (!dates) break;
     index++;
     if (scanned === REFRESH_SCAN_LIMIT - 1) nextCursor = index;
   }

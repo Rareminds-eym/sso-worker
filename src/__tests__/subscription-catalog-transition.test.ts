@@ -1,29 +1,28 @@
 import { describe, expect, it, vi } from 'vitest';
 import { commitCatalogTransition, prepareCatalogTransition, validateCatalogTransitionCommand } from '../lib/subscriptions/catalog-transition';
 import type { CatalogTransitionCommand, CatalogTransitionSnapshot } from '../lib/subscriptions/catalog-transition';
-import { commitCatalogAvailability, prepareCatalogAvailability, commitHybridIdentityTransition, prepareHybridIdentityTransition, validateHybridIdentityTransition } from '../lib/subscriptions/catalog-transition';
+import { commitCatalogAvailability, prepareCatalogAvailability } from '../lib/subscriptions/catalog-transition';
 
 const id = (value: number) => `10000000-0000-4000-8000-${String(value).padStart(12, '0')}`;
 function fixture() {
   const command: CatalogTransitionCommand = { schemaVersion: 1, operationId: id(1), productId: id(2), actorId: id(3),
-    approvalReference: 'Synthetic exact target approval', effectiveAt: 100, hybridPlanId: id(4),
+    approvalReference: 'Synthetic exact target approval', effectiveAt: 100,
     expectedPlans: [{ id: id(4), code: 'retained_owner_code', active: true }, { id: id(5), code: 'old', active: true },
       { id: id(6), code: 'pln_0123456789abcdef0123456789abcdef', active: true }],
     replacements: [{ legacyPlanId: id(5), planId: id(6), revisionId: id(7) }],
     retainedSubscriptions: [{ id: id(8), planId: id(5), purchasedTerms: { amount: '2500.00', features: ['original'],
       periodEndsAt: 500, historicalRevisionId: id(9) } }], preservation: 'retain_original_purchases_and_history' };
-  const snapshot: CatalogTransitionSnapshot = { productId: command.productId, hybridPlanId: command.hybridPlanId,
+  const snapshot: CatalogTransitionSnapshot = { productId: command.productId,
     plans: command.expectedPlans, subscriptions: command.retainedSubscriptions,
     publications: [{ planId: id(6), revisionId: id(7), productId: id(2) }] };
   return { command, snapshot };
 }
 describe('explicit catalog offer transition', () => {
-  it('prepares exact retirement while preserving original purchases and Hybrid without mutation', () => {
+  it('prepares exact retirement while preserving original purchases without mutation', () => {
     const { command, snapshot } = fixture(), original = structuredClone({ command, snapshot });
     const result = prepareCatalogTransition(command, snapshot, 100);
     expect(result.retirePlanIds).toEqual([id(5)]);
     expect(result.retainSubscriptionIds).toEqual([id(8)]);
-    expect(result.hybridPlanId).toBe(id(4));
     expect({ command, snapshot }).toEqual(original);
     expect(result).not.toHaveProperty('updatedSubscriptions');
   });
@@ -43,11 +42,9 @@ describe('explicit catalog offer transition', () => {
     expect(() => prepareCatalogTransition(command, { ...snapshot, publications: [] }, 100)).toThrow('published');
     expect(() => prepareCatalogTransition(command, { ...snapshot, publications: [...snapshot.publications, ...snapshot.publications] }, 100)).toThrow('published');
   });
-  it('rejects Hybrid retirement, rewrite cycles, incomplete preservation and duplicate cohorts', () => {
+  it('rejects rewrite cycles, incomplete preservation and duplicate cohorts', () => {
     const { command } = fixture();
     for (const candidate of [
-      { ...command, replacements: [{ ...command.replacements[0], legacyPlanId: command.hybridPlanId }] },
-      { ...command, replacements: [{ ...command.replacements[0], planId: command.hybridPlanId }] },
       { ...command, replacements: [...command.replacements, { legacyPlanId: id(6), planId: id(5), revisionId: id(7) }] },
       { ...command, retainedSubscriptions: [...command.retainedSubscriptions, ...command.retainedSubscriptions] },
       { ...command, retainedSubscriptions: [{ ...command.retainedSubscriptions[0], purchasedTerms: {} }] },
@@ -68,66 +65,11 @@ describe('explicit catalog offer transition', () => {
   });
 });
 
-describe('explicit retained Hybrid identity transition', () => {
-  function identityFixture() {
-    const { snapshot } = fixture();
-    const retainedSubscriptions = [{ id: id(20), planId: snapshot.hybridPlanId,
-      purchasedTerms: { planCode: 'retained_owner_code', amount: '123.00', historicalPolicy: { exact: true } } }];
-    const command = { schemaVersion: 1 as const, operationId: id(21), actorId: id(3), productId: snapshot.productId,
-      hybridPlanId: snapshot.hybridPlanId, expectedCode: 'retained_owner_code',
-      targetCode: 'pln_abcdef0123456789abcdef0123456789', effectiveAt: 100,
-      approvalReference: 'Synthetic exact identity migration approval', retainedSubscriptions,
-      preservation: 'retain_original_purchases_and_history' as const };
-    return { command, snapshot: { ...snapshot, subscriptions: [...snapshot.subscriptions, ...retainedSubscriptions] } };
-  }
-  it('prepares one canonical opaque code with unchanged UUID, purchased codes and unrelated plans', () => {
-    const { command, snapshot } = identityFixture(), before = structuredClone({ command, snapshot });
-    const result = prepareHybridIdentityTransition(command, snapshot, 100);
-    expect(result.plan).toEqual({ id: snapshot.hybridPlanId, productId: snapshot.productId, code: command.targetCode });
-    expect(result.preservedSubscriptionIds).toEqual([id(20)]);
-    expect({ command, snapshot }).toEqual(before);
-    expect(command.retainedSubscriptions[0].purchasedTerms.planCode).toBe(command.expectedCode);
-  });
-  it('rejects changed trusted UUID/product, changed historical purchases, stale code, collisions and future execution', () => {
-    const { command, snapshot } = identityFixture();
-    expect(() => prepareHybridIdentityTransition(command, { ...snapshot, hybridPlanId: id(5) }, 100)).toThrow('trusted');
-    expect(() => prepareHybridIdentityTransition(command, { ...snapshot, productId: id(30) }, 100)).toThrow('trusted');
-    expect(() => prepareHybridIdentityTransition(command, { ...snapshot, subscriptions: [] }, 100)).toThrow('purchase');
-    expect(() => prepareHybridIdentityTransition({ ...command, expectedCode: 'stale' }, snapshot, 100)).toThrow('baseline');
-    expect(() => prepareHybridIdentityTransition(command, { ...snapshot, plans: snapshot.plans.map(row => row.id === id(5) ? { ...row, code: command.targetCode } : row) }, 100)).toThrow('baseline');
-    expect(() => prepareHybridIdentityTransition(command, snapshot, 99)).toThrow('not effective');
-  });
-  it('rejects client exceptions, foreign purchase identities, repeated code rotations and malformed target codes', () => {
-    const { command } = identityFixture();
-    for (const value of [
-      { ...command, targetCode: 'hybrid' }, { ...command, targetCode: command.targetCode.toUpperCase() },
-      { ...command, expectedCode: command.targetCode }, { ...command, legacyCompatibility: true },
-      { ...command, retainedSubscriptions: [{ ...command.retainedSubscriptions[0], planId: id(5) }] },
-    ]) expect(() => validateHybridIdentityTransition(value)).toThrow();
-  });
-  it('uses exactly one owner operation, validates the full receipt and preserves uncertain outcomes', async () => {
-    const { command } = identityFixture();
-    const expected = { operationId: command.operationId, command,
-      plan: { id: command.hybridPlanId, productId: command.productId, code: command.targetCode }, preservedSubscriptionIds: [id(20)] };
-    const rpc = vi.fn().mockResolvedValue(expected);
-    expect(await commitHybridIdentityTransition({ rpc }, command)).toEqual(expected);
-    expect(rpc).toHaveBeenCalledExactlyOnceWith('commit_subscription_hybrid_identity_transition', { p_command: command });
-    for (const bad of [{ ...expected, plan: { ...expected.plan, id: id(5) } }, { ...expected, preservedSubscriptionIds: [] },
-      { ...expected, command: { ...command, expectedCode: 'changed' } }]) {
-      rpc.mockResolvedValueOnce(bad);
-      await expect(commitHybridIdentityTransition({ rpc }, command)).rejects.toThrow('acknowledgement');
-    }
-    rpc.mockRejectedValueOnce(new Error('uncertain owner transport'));
-    await expect(commitHybridIdentityTransition({ rpc }, command)).rejects.toThrow('uncertain owner transport');
-    expect(rpc).toHaveBeenCalledTimes(5);
-  });
-});
-
 describe('explicit published offer availability', () => {
   async function availabilityFixture() {
     const { snapshot } = fixture();
     const request = { schemaVersion: 1, operationId: id(40), productId: snapshot.productId,
-      hybridPlanId: snapshot.hybridPlanId, approvalReference: 'Synthetic exact offer activation approval', effectiveAt: 100,
+      approvalReference: 'Synthetic exact offer activation approval', effectiveAt: 100,
       entries: [{ planId: id(6), revisionId: id(7), expectedActive: false }] };
     const inactive = { ...snapshot, plans: snapshot.plans.map(plan => plan.id === id(6) ? { ...plan, active: false } : plan) };
     const canonicalPlan = { id: id(6), code: inactive.plans.find(plan => plan.id === id(6))!.code,
@@ -144,12 +86,12 @@ describe('explicit published offer availability', () => {
     expect(command.actorId).toBe(id(3));
     expect(f.snapshot).toEqual(before);
   });
-  it('rejects missing/currently changed pointers, active offers and retained Hybrid', async () => {
-    for (const mode of ['pointer', 'active', 'hybrid', 'scope'] as const) {
+  it('rejects missing/currently changed pointers, active offers and foreign offers', async () => {
+    for (const mode of ['pointer', 'active', 'foreign', 'scope'] as const) {
       const f = await availabilityFixture();
       if (mode === 'pointer') f.snapshot.publications = [];
       if (mode === 'active') f.snapshot.plans = f.snapshot.plans.map(plan => ({ ...plan, active: true }));
-      if (mode === 'hybrid') f.request.entries[0].planId = f.snapshot.hybridPlanId;
+      if (mode === 'foreign') f.request.entries[0].planId = id(99);
       if (mode === 'scope') f.request.productId = id(99);
       await expect(prepareCatalogAvailability(f.request, f.snapshot, id(3), f.reader, 100)).rejects.toThrow();
       expect(f.reader).not.toHaveBeenCalled();

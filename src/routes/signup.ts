@@ -10,7 +10,7 @@ import { signAccessToken } from "../lib/jwt";
 import { endpointRateLimit } from "../lib/rate-limit";
 import { publishSyncEvent } from "../lib/sync-queue";
 import { resolveAppUrl, validateEmail, validatePassword, validateRedirectUrl } from "../lib/validate";
-import { resolveEffectiveRoles } from "../lib/roles";
+import { resolveEffectivePermissions, resolveEffectiveRoles } from "../lib/roles";
 import type { Env, JwtClaims, SignupBody } from "../types";
 
 /**
@@ -174,11 +174,7 @@ export async function performSignup(
       family_created_at: new Date().toISOString(),
     });
 
-    const effectiveRoles = resolveEffectiveRoles({
-      claims,
-      explicitRole: role,
-      fallbackRole: "learner",
-    });
+    const effectiveRoles = resolveEffectiveRoles({ claims });
 
     const accessToken = await signAccessToken(
       {
@@ -187,6 +183,7 @@ export async function performSignup(
         org_id: result.org_id,
         roles: effectiveRoles,
         products: claims?.products ?? [],
+        permissions: resolveEffectivePermissions({ claims }),
         membership_status: claims?.membership_status ?? "active",
         is_email_verified: isEmailVerified,
         user_metadata: body.user_metadata ?? {},

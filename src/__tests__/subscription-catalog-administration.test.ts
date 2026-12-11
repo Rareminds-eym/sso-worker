@@ -59,7 +59,7 @@ async function credential(patch: Record<string, unknown> = {}) {
 }
 const worker = () => new SsoWorker(executionContext(), env);
 const installRequest = (overrides: Record<string, unknown> = {}) => ({ schemaVersion: 1, operationId: 'f0000000-0000-4000-8000-000000000001',
-  hybridPlanId: hybrid, approvalReference: 'Local B2b approved by owner', profiles: saved.profiles, ...overrides });
+  approvalReference: 'Local B2b approved by owner', profiles: saved.profiles, ...overrides });
 const calls = (suffix: string) => transport.mock.calls.filter(call => new URL(String(call[0])).pathname.endsWith(suffix));
 
 describe('signed catalog installation', () => {
@@ -100,12 +100,12 @@ describe('signed legacy retirement', () => {
   const legacy = 'a1000000-0000-4000-8000-000000000001', target = profiles[1].bundle.draft.plan.id, revision = 'a2000000-0000-4000-8000-000000000001';
   const subscription = (id: string) => ({ id, plan_id: legacy, plan_code: 'basic', plan_type: 'Skill Starter', plan_amount: 499, billing_cycle: 'yearly',
     features: [], subscription_start_date: '2026-01-01T00:00:00+00:00', subscription_end_date: '2027-01-01T00:00:00+00:00', plan_revision_id: null,
-    lifecycle_state: null, lifecycle_policy: null, metadata: {} });
+    lifecycle_version: null, lifecycle_policy: null, metadata: {} });
   beforeEach(() => {
     transitionPlans = [hybridRow, { id: legacy, plan_code: 'basic', is_active: true }, { id: target, plan_code: 'pln_target', is_active: true }];
     publications = [{ plan_id: target, revision_id: revision }];
   });
-  const request = () => ({ schemaVersion: 1, operationId: 'f0000000-0000-4000-8000-000000000002', hybridPlanId: hybrid,
+  const request = () => ({ schemaVersion: 1, operationId: 'f0000000-0000-4000-8000-000000000002',
     approvalReference: 'Local B2c approved by owner', replacements: [{ legacyPlanId: legacy, planId: target, revisionId: revision }] });
   it('retires only mapped legacy plans and carries every paged purchase unchanged for owner comparison', async () => {
     subscriptionPages = [Array.from({ length: 1000 }, (_, index) => subscription(`b1000000-0000-4000-8000-${String(index).padStart(12, '0')}`)),
@@ -117,67 +117,13 @@ describe('signed legacy retirement', () => {
     expect(command.replacements).toEqual(request().replacements);
     expect(command.retainedSubscriptions[0].purchasedTerms).toMatchObject({ planCode: 'basic', amount: 499, endsAt: '2027-01-01T00:00:00+00:00' });
   });
-  it('refuses unpublished targets, Hybrid rewrites and non-administrators without writing', async () => {
+  it('refuses unpublished targets and non-administrators without writing', async () => {
     const token = await credential();
     publications = [];
     expect(await worker().retireLegacySubscriptionCatalog(token, product, request())).toEqual({ kind: 'invalid' });
     publications = [{ plan_id: target, revision_id: revision }];
-    expect(await worker().retireLegacySubscriptionCatalog(token, product, { ...request(), replacements: [{ legacyPlanId: hybrid, planId: target, revisionId: revision }] })).toEqual({ kind: 'invalid' });
     live = { roles: ['owner'], membership_status: 'active' };
     expect(await worker().retireLegacySubscriptionCatalog(token, product, request())).toEqual({ kind: 'forbidden' });
     expect(calls('/commit_subscription_catalog_transition')).toHaveLength(0);
-  });
-});
-
-describe('signed Hybrid catalog adoption', () => {
-  const legacyConfig = { all: { display_name: 'Hybrid', purchase_mode: 'contact_sales' } };
-  const identities = { targetCode: `pln_${'c'.repeat(32)}`, revisionId: 'c0000000-0000-4000-8000-000000000001',
-    includedCreditsId: 'c0000000-0000-4000-8000-000000000002', ruleId: 'c0000000-0000-4000-8000-000000000003' };
-  const request = (overrides: Record<string, unknown> = {}) => ({ schemaVersion: 1, operationId: 'f0000000-0000-4000-8000-000000000003',
-    identityOperationId: 'f0000000-0000-4000-8000-000000000004', hybridPlanId: hybrid, approvalReference: 'Local Hybrid adoption approved by owner', identities, ...overrides });
-  let hybridPlan: Record<string, unknown>;
-  beforeEach(() => {
-    hybridPlan = { id: hybrid, plan_code: 'hybrid', product_id: product, is_active: true, applicable_entities: ['school', 'college', 'university'], entity_config: legacyConfig };
-    transitionPlans = [hybridRow]; publications = [];
-    subscriptionPages = [[{ id: 'b3000000-0000-4000-8000-000000000001', plan_id: hybrid, plan_code: 'hybrid', plan_type: 'b2b', plan_amount: 0,
-      billing_cycle: 'custom', features: [], subscription_start_date: '2026-10-01T00:00:00+00:00', subscription_end_date: '2027-10-01T00:00:00+00:00',
-      plan_revision_id: null, lifecycle_state: null, lifecycle_policy: null, metadata: {} }]];
-    const base = transport.getMockImplementation()!;
-    transport.mockImplementation(async (input, init) => {
-      const url = new URL(String(input));
-      if (url.pathname.endsWith('/plans') && url.searchParams.get('select')?.startsWith('id,plan_code,product_id')) return Response.json([hybridPlan]);
-      if (url.pathname.endsWith('/adopt_subscription_hybrid_catalog_offer')) {
-        const { p_command: command } = JSON.parse(String(init?.body));
-        return Response.json({ operationId: command.operationId, identity: { operationId: command.identity.operationId, command: command.identity,
-          plan: { id: hybrid, code: command.identity.targetCode, productId: product }, preservedSubscriptionIds: command.identity.retainedSubscriptions.map((row: { id: string }) => row.id) },
-        plan: { id: hybrid, code: command.identity.targetCode, productId: product }, configurationKeys: Object.keys(command.configuration).sort() });
-      }
-      return base(input, init);
-    });
-  });
-  it('adopts Hybrid atomically: opaque code, owner configuration, retained purchases and legacy keys preserved', async () => {
-    const result = await worker().adoptHybridCatalogOffer(await credential(), product, request(), features);
-    expect(result).toMatchObject({ kind: 'adopted', receipt: { plan: { id: hybrid, code: identities.targetCode } } });
-    const [call] = calls('/adopt_subscription_hybrid_catalog_offer');
-    const command = JSON.parse(String(call[1]?.body)).p_command;
-    expect(command.expectedConfiguration).toEqual(legacyConfig);
-    expect(command.identity).toMatchObject({ expectedCode: 'hybrid', targetCode: identities.targetCode, actorId: actor, hybridPlanId: hybrid });
-    expect(command.identity.retainedSubscriptions).toHaveLength(1);
-    expect(Object.keys(command.configuration).every((key: string) => key.startsWith('subscription_'))).toBe(true);
-    expect(command.configuration.subscription_presentation.copy.highlights).toHaveLength(6);
-    expect(command.configuration.subscription_commerce_eligibility.bindings.map((row: { audience: string }) => row.audience)).toEqual(['school', 'college', 'university']);
-  });
-  it('refuses an adopted plan, differing audiences, reused identities and non-administrators without writing', async () => {
-    const token = await credential();
-    hybridPlan.entity_config = { ...legacyConfig, subscription_presentation: {} };
-    expect(await worker().adoptHybridCatalogOffer(token, product, request(), features)).toEqual({ kind: 'invalid' });
-    hybridPlan.entity_config = legacyConfig; hybridPlan.applicable_entities = ['school'];
-    expect(await worker().adoptHybridCatalogOffer(token, product, request(), features)).toEqual({ kind: 'invalid' });
-    hybridPlan.applicable_entities = ['school', 'college', 'university'];
-    expect(await worker().adoptHybridCatalogOffer(token, product, request({ identityOperationId: request().operationId }), features)).toEqual({ kind: 'invalid' });
-    expect(await worker().adoptHybridCatalogOffer(token, product, request({ identities: { ...identities, targetCode: 'hybrid2' } }), features)).toEqual({ kind: 'invalid' });
-    live = { roles: ['owner'], membership_status: 'active' };
-    expect(await worker().adoptHybridCatalogOffer(token, product, request(), features)).toEqual({ kind: 'forbidden' });
-    expect(calls('/adopt_subscription_hybrid_catalog_offer')).toHaveLength(0);
   });
 });
