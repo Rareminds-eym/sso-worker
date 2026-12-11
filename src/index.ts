@@ -108,6 +108,20 @@ import type {
   SsoServiceBinding
 } from "./rpc/contracts";
 
+/** Error type, message and top stack frames, plus the command shape (no ids, token or amounts). */
+function commerceFailureDetails(error: unknown, request: unknown) {
+  const command = request && typeof request === 'object' ? request as Record<string, unknown> : {};
+  const failure = error instanceof Error ? error : new Error(String(error));
+  return {
+    name: failure.name, constructor: failure.constructor?.name, message: failure.message.slice(0, 300),
+    stack: (failure.stack ?? '').split('\n').slice(1, 6).map(line => line.trim()),
+    kind: typeof command.kind === 'string' ? command.kind : null,
+    purpose: typeof command.purpose === 'string' ? command.purpose : null,
+    expectedVersion: typeof command.expectedVersion === 'number' ? command.expectedVersion : null,
+    subjectKind: command.subject && typeof command.subject === 'object' ? (command.subject as Record<string, unknown>).kind ?? null : null,
+  };
+}
+
 // ─── WorkerEntrypoint ─────────────────────────────────────────
 export class SsoWorker extends WorkerEntrypoint<Env> {
   // WorkerEntrypoint supplies these at runtime; keep the private binding
@@ -1166,6 +1180,9 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
       if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const };
       // Deterministic rejections cross the RPC boundary as data; error classes do not survive it.
       if (error instanceof CommerceRejection) return { kind: 'rejected' as const, reason: error.code };
+      // Unexpected failures surface to the caller as a 503 and in Workers logs only as a generic
+      // "hung" exception, so record what failed. No token, actor or request body is logged.
+      console.error('[SUBSCRIPTION_COMMERCE] unexpected failure', JSON.stringify(commerceFailureDetails(error, request)));
       throw error;
     }
   }
