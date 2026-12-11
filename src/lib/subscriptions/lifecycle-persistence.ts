@@ -252,7 +252,9 @@ export async function readSubscriptionLifecycleReplay(database: Database, operat
   const capture=saved.capture===undefined?undefined:parseLifecycleCapture(saved.capture);
   // The decision is reconstructed with the same lineage rule it was made with.
   const revisionLineage = new Map(audit.operation === 'upgrade' || audit.operation === 'downgrade'
-    ? [[next.revisionId, await readRevisionLineage(database, next.planId, next.revisionId)]] : []);
+    ? await Promise.all([[next.revisionId, readRevisionLineage(database, next.planId, next.revisionId)] as const,
+      [state.revisionId, readRevisionLineage(database, state.planId, state.revisionId)] as const]
+      .map(async ([id, read]) => [id, await read] as [string, string[]])) : []);
   const context: LifecycleContext = {now,actorId:actor,subject:expectedSubject,allowedOperations,quotes:new Map(payment === null ? [] : [[payment.quote.id,payment.quote]]),settlements:new Map(payment === null ? [] : [[payment.settlement.id,payment.settlement]]),captures:new Map(capture===undefined?[]:[[capture.settlementId,capture]]),approvals:new Map(),publishedRevisions:publications,targetPolicies:new Map([[next.revisionId,targetPolicy]]),revisionChanges,revisionLineage};
   const identity = commandIdentity(id,state,request,policy,context);
   if (!equal(saved,identity)) fail('Lifecycle replay identity is malformed');
