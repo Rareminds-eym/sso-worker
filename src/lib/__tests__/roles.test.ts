@@ -1,95 +1,36 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { resolveEffectiveRoles } from "../roles";
+import { describe, it, expect } from "vitest";
+import { resolveEffectivePermissions, resolveEffectiveRoles } from "../roles";
 
-describe("resolveEffectiveRoles", () => {
-  let consoleErrorSpy: any;
-  let consoleWarnSpy: any;
-
-  beforeEach(() => {
-    consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    consoleWarnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+describe("resolveEffectiveRoles (fail-closed)", () => {
+  it("returns authoritative claims roles if present", () => {
+    expect(resolveEffectiveRoles({ claims: { roles: ["admin", "editor"] } })).toEqual(["admin", "editor"]);
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  it("returns [] when claims are missing or null — no metadata/default fallback", () => {
+    expect(resolveEffectiveRoles({ claims: null })).toEqual([]);
+    expect(resolveEffectiveRoles({ claims: undefined })).toEqual([]);
+    expect(resolveEffectiveRoles({})).toEqual([]);
   });
 
-  it("should return authoritative claims roles if present", () => {
-    const result = resolveEffectiveRoles({
-      claims: { roles: ["admin", "editor"] },
-      userMetadata: { role: "learner" },
-      explicitRole: "owner",
-    });
-    expect(result).toEqual(["admin", "editor"]);
-    expect(consoleErrorSpy).not.toHaveBeenCalled();
-    expect(consoleWarnSpy).not.toHaveBeenCalled();
+  it("returns [] when claims roles are empty", () => {
+    expect(resolveEffectiveRoles({ claims: { roles: [] } })).toEqual([]);
   });
 
-  it("should prioritize explicitRole if claims is missing", () => {
-    const result = resolveEffectiveRoles({
-      claims: null,
-      userMetadata: { role: "learner" },
-      explicitRole: "owner",
-    });
-    expect(result).toEqual(["owner"]);
-    expect(consoleErrorSpy).toHaveBeenCalledWith(
-      expect.stringContaining("claims is null or undefined")
-    );
+  it("drops non-string entries", () => {
+    expect(resolveEffectiveRoles({ claims: { roles: ["admin", 7 as never] } })).toEqual(["admin"]);
+  });
+});
+
+describe("resolveEffectivePermissions (fail-closed)", () => {
+  it("returns authoritative claims permissions if present", () => {
+    expect(
+      resolveEffectivePermissions({ claims: { permissions: ["member.invite"] } }),
+    ).toEqual(["member.invite"]);
   });
 
-  it("should fall back to userMetadata role if claims is missing and explicitRole is absent", () => {
-    const result = resolveEffectiveRoles({
-      claims: null,
-      userMetadata: { role: "college_admin" },
-    });
-    expect(result).toEqual(["college_admin"]);
-    expect(consoleErrorSpy).toHaveBeenCalled();
-  });
-
-  it("should fall back to userMetadata roles array first element if claims is missing and role is absent", () => {
-    const result = resolveEffectiveRoles({
-      claims: undefined,
-      userMetadata: { roles: ["school_admin", "learner"] },
-    });
-    expect(result).toEqual(["school_admin"]);
-    expect(consoleErrorSpy).toHaveBeenCalled();
-  });
-
-  it("should fall back to fallbackRole if everything is missing", () => {
-    const result = resolveEffectiveRoles({
-      claims: null,
-      fallbackRole: "member",
-    });
-    expect(result).toEqual(["member"]);
-    expect(consoleErrorSpy).toHaveBeenCalled();
-  });
-
-  it("should default to learner fallback if fallbackRole is not provided and everything is missing", () => {
-    const result = resolveEffectiveRoles({
-      claims: null,
-    });
-    expect(result).toEqual(["learner"]);
-    expect(consoleErrorSpy).toHaveBeenCalled();
-  });
-
-  it("should prioritize explicitRole if claims is present but empty", () => {
-    const result = resolveEffectiveRoles({
-      claims: { roles: [] },
-      userMetadata: { role: "learner" },
-      explicitRole: "owner",
-    });
-    expect(result).toEqual(["owner"]);
-    expect(consoleWarnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("claims has no roles")
-    );
-  });
-
-  it("should fall back to userMetadata role if claims is empty and explicitRole is absent", () => {
-    const result = resolveEffectiveRoles({
-      claims: { roles: [] },
-      userMetadata: { role: "college_admin" },
-    });
-    expect(result).toEqual(["college_admin"]);
-    expect(consoleWarnSpy).toHaveBeenCalled();
+  it("returns [] before the permissions claim exists (old tokens / unapplied migration)", () => {
+    expect(resolveEffectivePermissions({ claims: {} })).toEqual([]);
+    expect(resolveEffectivePermissions({ claims: null })).toEqual([]);
+    expect(resolveEffectivePermissions({})).toEqual([]);
   });
 });

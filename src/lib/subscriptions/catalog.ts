@@ -23,14 +23,6 @@ export function validatePlanIdentity(value: unknown): PlanIdentity {
   return Object.freeze({ id: uuid(input.id, 'plan.id'), code, productId: uuid(input.productId, 'plan.productId') });
 }
 
-/** Identity creation never inserts a row or changes an existing Hybrid identity. */
-export function createPlanIdentity(productId: string): PlanIdentity {
-  const product = uuid(productId, 'plan.productId');
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  const code = `pln_${Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')}`;
-  return Object.freeze({ id: crypto.randomUUID(), code, productId: product });
-}
-
 function limit(value: unknown, path: string): ConfiguredLimit {
   const input = record(value, path, ['kind', 'value']);
   const kind = choice(input.kind, `${path}.kind`, ['finite', 'unlimited', 'contract_required']);
@@ -128,20 +120,3 @@ export function validatePlanRevision(value: unknown, registry: CatalogRegistry):
   });
 }
 
-/** Select a configured reference only. The publication owner must supply verified candidate state. */
-export function selectEntryPlan(
-  productId: string, audience: string, bindings: readonly EntryPlanBinding[], candidates: readonly EntryPlanCandidate[],
-): EntryPlanReference {
-  const product = uuid(productId, 'entry.productId');
-  const key = text(audience, 'entry.audience');
-  const matching = bindings.filter(item => uuid(item.productId, 'binding.productId') === product && item.audience === key);
-  if (matching.length !== 1) invalid('entry', 'exactly one configured entry plan is required');
-  const planId = uuid(matching[0].planId, 'binding.planId');
-  const plans = candidates.filter(item => uuid(item.id, 'candidate.id') === planId);
-  if (plans.length !== 1) invalid('entry', 'configured plan must resolve exactly once');
-  const plan = plans[0];
-  if (plan.isActive !== true || uuid(plan.productId, 'candidate.productId') !== product || !plan.audiences.includes(key)) {
-    invalid('entry', 'configured plan is inactive or ineligible');
-  }
-  return Object.freeze({ planId, revisionId: uuid(plan.publishedRevisionId, 'candidate.publishedRevisionId') });
-}
