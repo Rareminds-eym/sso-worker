@@ -514,7 +514,12 @@ export async function executeSubscriptionLifecycle(env: Env, token: unknown, pro
   const checked = operation === 'upgrade' ? quotes.values().next().value?.revisionId
     : operation === 'downgrade' && request.targetRevisionId !== undefined ? uuid(request.targetRevisionId, 'lifecycle.target') : undefined;
   const checkedRevision = checked === undefined ? undefined : publishedRevisions.get(checked);
-  if (checkedRevision) revisionLineage.set(checkedRevision.revisionId, await readRevisionLineage(context.database, checkedRevision.planId, checkedRevision.revisionId));
+  if (checkedRevision) {
+    const [targetLineage, sourceLineage] = await Promise.all([
+      readRevisionLineage(context.database, checkedRevision.planId, checkedRevision.revisionId),
+      readRevisionLineage(context.database, context.state.planId, context.state.revisionId)]);
+    revisionLineage.set(checkedRevision.revisionId, targetLineage).set(context.state.revisionId, sourceLineage);
+  }
   // No approval owner exists for this path (WS6: approval branches removed).
   // Suspend/reactivate proceed without approval evidence; the empty map means
   // a fabricated approvalId can never resolve to anything.
