@@ -52,7 +52,7 @@ export interface CommerceActor { actorId: string; subject: CommerceSubject; audi
 /** Stable codes for deterministic commerce rejections. The SkillPassport Pages
  * contract and browser client mirror this list; retrying never changes the outcome. */
 export const COMMERCE_REJECTION_REASONS = ['order_unavailable', 'operation_pending', 'existing_subscription',
-  'quote_expired', 'state_changed', 'reconciliation_required', 'checkout_released', 'operation_conflict'] as const;
+  'quote_expired', 'state_changed', 'reconciliation_required', 'checkout_released', 'operation_conflict', 'upgrade_unavailable'] as const;
 export type CommerceRejectionReason = typeof COMMERCE_REJECTION_REASONS[number];
 
 /** Deterministic domain rejection: the same request can never succeed by retrying. */

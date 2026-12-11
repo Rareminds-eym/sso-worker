@@ -65,7 +65,10 @@ async function paidTransition(database: Database, stored: Awaited<ReturnType<typ
   const startsPaidPeriod = purpose === 'upgrade' && source.purchaseMode === 'free' && stored.policy.billing === 'not_applicable';
   if (!startsPaidPeriod && !same(policy, stored.policy)) fail('Target lifecycle policy is incompatible with the retained subscription');
   const changes = publishedRevisionChanges(source.configuration, target.configuration);
-  if (purpose === 'upgrade' && !changes.some(c => c.fromRevisionId === stored.state.revisionId && c.toRevisionId === revisionId && c.operation === 'upgrade')) fail('Approved upgrade transition unavailable');
+  // No published approval for this move: a deterministic rejection the buyer can act on, not an outage.
+  if (purpose === 'upgrade' && !changes.some(c => c.fromRevisionId === stored.state.revisionId && c.toRevisionId === revisionId && c.operation === 'upgrade')) {
+    throw new CommerceRejection('upgrade_unavailable', 'Approved upgrade transition unavailable');
+  }
   return { policy, changes, sourcePurchaseMode: source.purchaseMode === 'free' ? 'free' as const : 'self_service' as const };
 }
 function price(value: unknown): PriceOption {
