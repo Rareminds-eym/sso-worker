@@ -346,6 +346,9 @@ export async function readPendingCommerceCheckout(env: Env, token: unknown, prod
     if (settles.some(row => row.receipt !== null && row.receipt !== undefined)) return { pending: false } as const;
     const orders = await byQuote('order');
     const orderRow = orders.find(row => row.receipt !== null && row.receipt !== undefined);
+    // A voided or never-issued order was released without payment: nothing to resume or reconcile.
+    const orderKind = (orderRow?.receipt as { kind?: unknown } | undefined)?.kind;
+    if (orderKind === 'voided_unpaid' || orderKind === 'not_issued') continue;
     const validUntil = integer(quote.validUntil, 'pending.quote.validUntil');
     if (!orderRow && validUntil <= now) continue; // abandoned expired quote: keep scanning older candidates
     const settleRow = settles[0];
