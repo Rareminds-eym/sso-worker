@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { aiCreditWallet, type ReserveAiCreditsInput, type RecordAiCreditInvocationInput } from '@/lib/ai-credits';
+import { aiCreditWallet, type ReserveAiCreditsInput, type RecordAiCreditInvocationInput, type BeginAiCreditExecutionInput } from '@/lib/ai-credits';
 import { signLteAccessToken } from "./lib/app-token";
 import { audit } from "./lib/audit";
 import {
@@ -67,7 +67,6 @@ import {
 import { performQueueUserSync } from "./routes/user-sync";
 import type {
   AccessTokenPayload,
-  BeginCareerOperationResult,
   CareerCreditBalance,
   Env,
   FinishCareerOperationResult,
@@ -196,77 +195,8 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
       console.error(`[SSO] Failed to process webhook events: ${errMessage}`);
     }
 
-    // Drain Career AI credit balance-sync outbox (durable delivery intent
-    // written transactionally by grant/settle). Direct HTTPS POST mirrors the
-    // payment dispatch above; credit snapshots never travel SYNC_QUEUE (the
-    // consumer router is exhaustive and out of scope for this phase).
-    // Note: this cron runs daily — on-demand canonical refresh via
-    // getCareerCredits (Phase 4 GET /api/career/credits) covers UI freshness.
-    try {
-      const pendingSync = await database.query<Record<string, unknown>>(
-        "ai_credit_sync_outbox?status=in.(pending,failed)&attempts=lt.10&order=created_at.asc&limit=10",
-      );
-      if (pendingSync && pendingSync.length > 0) {
-        if (!this.env.SKILLPASSPORT_URL || !this.env.INTERNAL_WEBHOOK_SECRET) {
-          throw new Error("SKILLPASSPORT URL or INTERNAL_WEBHOOK_SECRET not configured. Cannot dispatch credit sync.");
-        }
-        for (const row of pendingSync) {
-          const outboxId = row.id as string;
-          const attempts = (row.attempts as number | null) ?? 0;
-          if (attempts >= 10) {
-            console.error(`[SSO] Credit sync ${outboxId} exceeded retries, leaving for ops`);
-            continue;
-          }
-          try {
-            const snapshot = await database.queryOne<Record<string, unknown>>(
-              `user_ai_credit_accounts?id=eq.${encodeURIComponent(row.account_id as string)}&select=id,user_id,product_id,scope,granted_credits,spent_credits,revision,updated_at`,
-            );
-            if (!snapshot) throw new Error("Credit account missing for outbox row");
-            // PostgREST table numerics become JS numbers. Obtain monetary
-            // values as decimal TEXT through the canonical balance RPC.
-            const balance = await database.rpc<CareerCreditBalance>("career_credit_balance_json", { p_account_id: row.account_id });
-            if (!balance.ok || typeof balance.granted_credits !== "string" || typeof balance.spent_credits !== "string") {
-              throw new Error("Credit balance projection is unavailable");
-            }
-            snapshot.granted_credits = balance.granted_credits;
-            snapshot.spent_credits = balance.spent_credits;
-            snapshot.revision = balance.revision;
-            const dispatchResponse = await fetchWithTimeout(
-              `${this.env.SKILLPASSPORT_URL}/sync/credit-balance`,
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'Authorization': `Bearer ${this.env.INTERNAL_WEBHOOK_SECRET}`,
-                },
-                body: JSON.stringify({ action: 'balance', data: { account: snapshot } }),
-              },
-              10000,
-            );
-            if (!dispatchResponse.ok) {
-              throw new Error(`Credit sync failed with status ${dispatchResponse.status}: ${await dispatchResponse.text()}`);
-            }
-            const acknowledgement = await dispatchResponse.json() as { success?: boolean };
-            if (acknowledgement.success !== true) throw new Error("Credit sync was not acknowledged");
-            await database.update("ai_credit_sync_outbox", { id: `eq.${encodeURIComponent(outboxId)}` }, {
-              status: "sent",
-              attempts: attempts + 1,
-              revision: snapshot.revision,
-              sent_at: new Date().toISOString(),
-            });
-          } catch (syncErr: unknown) {
-            await database.update("ai_credit_sync_outbox", { id: `eq.${encodeURIComponent(outboxId)}` }, {
-              status: "failed",
-              attempts: attempts + 1,
-            });
-            console.error(`[SSO] Credit sync ${outboxId} failed:`, syncErr instanceof Error ? syncErr.message : String(syncErr));
-          }
-        }
-      }
-    } catch (err: unknown) {
-      const errMessage = err instanceof Error ? err.message : String(err);
-      console.error(`[SSO] Failed to drain credit sync outbox: ${errMessage}`);
-    }
+    // Credit balances are read canonically; retired cache-sync rows remain in SQL.
+
   }
 
   // ══════════════════════════════════════════════════════════════
@@ -1246,8 +1176,15 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     return aiCreditWallet(this.env).get(userId, productId);
   }
 
+  async getAiCreditBalance(userId: string, productId: string) {
+    return aiCreditWallet(this.env).balance(userId, productId);
+  }
+
   async reserveAiCredits(input: ReserveAiCreditsInput) {
     return aiCreditWallet(this.env).reserve(input);
+  }
+  async beginAiCreditExecution(input: BeginAiCreditExecutionInput) {
+    return aiCreditWallet(this.env).begin(input);
   }
 
   async getAiCreditOperation(userId: string, productId: string, operationId: string) {
@@ -1260,23 +1197,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
 
   async finalizeAiCredits(input: { operationRecordId: string; noDispatch?: boolean }) {
     return aiCreditWallet(this.env).finalize(input.operationRecordId, input.noDispatch);
-  }
-
-  async beginCareerOperation(input: {
-    userId: string; operationId: string; executionId: string;
-    sessionId: string; action: string; payloadHash: string;
-  }): Promise<BeginCareerOperationResult> {
-    if (!input?.userId || !input.operationId || !input.executionId || !input.sessionId || !input.action || !input.payloadHash) {
-      throw new Error("userId, operationId, executionId, sessionId, action and payloadHash are required");
-    }
-    return db(this.env).rpc<BeginCareerOperationResult>("begin_career_operation", {
-      p_user_id: input.userId,
-      p_operation_id: input.operationId,
-      p_execution_id: input.executionId,
-      p_session_id: input.sessionId,
-      p_action: input.action,
-      p_payload_hash: input.payloadHash,
-    });
   }
 
   async registerCareerInvocation(input: {

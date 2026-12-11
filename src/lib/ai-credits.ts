@@ -41,6 +41,7 @@ export interface ReserveAiCreditsInput {
   payloadHash: string;
   maxCredits: string;
 }
+export type BeginAiCreditExecutionInput = Omit<ReserveAiCreditsInput, 'maxCredits'>;
 export interface RecordAiCreditInvocationInput {
   operationRecordId: string;
   invocationId: string;
@@ -67,6 +68,17 @@ function decimal(value: unknown, label: string, positive = false): asserts value
  * recording resolution. There is deliberately no browser/HTTP mutation route. */
 export function aiCreditWallet(env: Env) {
   return {
+    begin(input: BeginAiCreditExecutionInput): Promise<AiWalletResult> {
+      uuid(input.userId, 'userId'); uuid(input.productId, 'productId');
+      if (typeof input.featureKey !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,95}$/.test(input.featureKey)) throw new Error('featureKey is invalid');
+      text(input.operationId, 'operationId', 128); text(input.executionId, 'executionId', 128); text(input.payloadHash, 'payloadHash', 256);
+      return db(env).rpc('begin_ai_wallet_execution', { p_user_id: input.userId, p_product_id: input.productId, p_feature_key: input.featureKey,
+        p_operation_id: input.operationId, p_execution_id: input.executionId, p_payload_hash: input.payloadHash });
+    },
+    balance(userId: string, productId: string): Promise<AiWalletResult> {
+      uuid(userId, 'userId'); uuid(productId, 'productId');
+      return db(env).rpc('get_ai_wallet_balance', { p_user_id: userId, p_product_id: productId });
+    },
     get(userId: string, productId: string): Promise<AiWalletResult> {
       uuid(userId, 'userId'); uuid(productId, 'productId');
       return db(env).rpc('get_ai_wallet', { p_user_id: userId, p_product_id: productId });

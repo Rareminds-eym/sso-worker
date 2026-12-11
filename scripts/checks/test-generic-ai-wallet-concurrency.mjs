@@ -35,9 +35,14 @@ let created=false;
 try {
   docker(['createdb','-U','postgres','--template=template0',database]); created=true;
   sql('CREATE TABLE users(id uuid PRIMARY KEY); CREATE TABLE products(id uuid PRIMARY KEY,code text UNIQUE);');
-  for(const name of ['20270328020001_ai_credit_schema.sql','20270328020008_credit_policy_terms_immutable.sql',
+  for(const name of ['20270328020001_ai_credit_schema.sql','20270328020002_ai_credit_functions.sql',
+    '20270328020003_career_balance_product_id.sql','20270328020004_credit_hardening.sql',
+    '20270328020005_credit_canonical_product.sql','20270328020006_credit_pending_admission.sql',
+    '20270328020007_credit_cancelled_recovery.sql','20270328020008_credit_policy_terms_immutable.sql',
     '20270328020009_generic_ai_wallet.sql','20270328020010_generic_ai_wallet_functions.sql',
-    '20270328020011_generic_ai_wallet_legacy_transfer.sql']) {
+    '20270328020011_generic_ai_wallet_legacy_transfer.sql','20270328020012_ai_wallet_balance_snapshot.sql','20270328020013_ai_wallet_execution_billing.sql',
+    '20270328020014_skillpassport_shared_ai_funding.sql','20270328020015_retire_ai_balance_cache_sync.sql',
+    '20270328020016_archive_retired_credit_display.sql']) {
     sql(readFileSync(new URL(`supabase/migrations/${name}`,root),'utf8'));
   }
   sql(`INSERT INTO users VALUES('${user}'); INSERT INTO products VALUES('${product}','synthetic-platform');
@@ -71,6 +76,23 @@ try {
   assert.ok(repeated.every(row=>row.ok));
   assert.equal(new Set(repeated.map(row=>row.operation_record_id)).size,1);
   assert.equal(repeated.filter(row=>row.duplicate===false).length,1);
+  // The new provisional admission remains idempotent under independent sessions.
+  const sharedUser='20000000-0000-4000-8000-000000000005';
+  sql(`INSERT INTO users VALUES('${sharedUser}');
+    UPDATE ai_credit_funding_policies SET active=false WHERE feature_key='future.feature';
+    INSERT INTO ai_credit_funding_policies(product_id,feature_key,mode,conversion_policy_id,active,reservation_credits,expand_on_settlement)
+      VALUES('${product}','future.feature','shared','${conversion}',true,1,true);`);
+  const beginnings=(await Promise.all(Array.from({length:8},()=>parallelSql(`SELECT begin_ai_wallet_execution('${sharedUser}','${product}','future.feature','provisional','execution-provisional','hash');`)))).flatMap(jsonLines);
+  assert.equal(beginnings.filter(row=>row.duplicate===false).length,1);
+  const provisional=beginnings[0].operation_record_id;
+  const newInvocation='40000000-0000-4000-8000-000000000005';
+  sql(`SELECT record_ai_wallet_invocation('${provisional}','${newInvocation}','model','prepared');
+    SELECT record_ai_wallet_invocation('${provisional}','${newInvocation}','model','dispatched');
+    SELECT record_ai_wallet_invocation('${provisional}','${newInvocation}','model','resolved','expanded-log',0.025);`);
+  const expanded=(await Promise.all(Array.from({length:8},()=>parallelSql(`SELECT finalize_ai_wallet_operation('${provisional}',false);`)))).flatMap(jsonLines);
+  assert.equal(expanded.filter(row=>row.duplicate===false).length,1);
+  assert.equal(sql(`SELECT spent_credits::text FROM user_ai_credit_accounts WHERE user_id='${sharedUser}';`).trim(),'2.500000000000');
+  assert.equal(sql(`SELECT count(*) FROM ai_credit_ledger WHERE wallet_operation_id='${provisional}';`).trim(),'1');
   const legacyUser='20000000-0000-4000-8000-000000000003';
   const raceUser='20000000-0000-4000-8000-000000000004';
   sql(`UPDATE ai_credit_wallet_settings SET legacy_scopes=ARRAY['legacy_scope'];

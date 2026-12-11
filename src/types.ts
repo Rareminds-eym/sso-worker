@@ -340,6 +340,8 @@ export interface SalesSubscription {
 
 // ─── Career AI credit wallet (decimal amounts cross as strings) ───
 export interface CareerCreditBalance {
+  scope?: string;
+  reserved_credits?: string;
   ok: boolean;
   error?: string;
   account_id?: string;
@@ -350,20 +352,6 @@ export interface CareerCreditBalance {
   revision?: number;
   active_operation_id?: string | null;
   has_pending_cost?: boolean;
-}
-
-export interface BeginCareerOperationResult {
-  ok: boolean;
-  error?: string;
-  duplicate?: boolean;
-  account_id?: string;
-  operation_record_id?: string;
-  policy_id?: string;
-  execution_id?: string;
-  revision?: number;
-  active_operation_id?: string;
-  spent_credits?: string;
-  granted_credits?: string;
 }
 
 export interface RegisterCareerInvocationResult {

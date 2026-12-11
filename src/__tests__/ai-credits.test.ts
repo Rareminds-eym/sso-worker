@@ -14,6 +14,11 @@ const input: ReserveAiCreditsInput = { userId: user, productId: product,
 
 beforeEach(() => { vi.clearAllMocks(); vi.mocked(db).mockReturnValue({ rpc } as never); });
 describe('generic AI wallet boundary', () => {
+  it('uses a scoped read-only snapshot for UI reads rather than the starter initializer', async () => {
+    await wallet.balance(user, product);
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('get_ai_wallet_balance', { p_user_id: user, p_product_id: product });
+    expect(() => wallet.balance('invalid', product)).toThrow();
+  });
   it('passes arbitrary registered feature keys and decimal strings unchanged', async () => {
     await wallet.reserve(input);
     expect(rpc).toHaveBeenCalledWith('reserve_ai_wallet_operation', {
@@ -56,4 +61,11 @@ describe('generic AI wallet boundary', () => {
     await wallet.finalize(user);
     expect(rpc).toHaveBeenCalledWith('finalize_ai_wallet_operation', { p_operation_id: user, p_no_dispatch: false });
   });
+});
+
+it('begins generic execution with SSO policy-selected hold and no client amount', async()=>{
+ const {maxCredits,...execution}=input;await wallet.begin(execution);
+ expect(rpc).toHaveBeenCalledWith('begin_ai_wallet_execution',{p_user_id:user,p_product_id:product,p_feature_key:input.featureKey,
+ p_operation_id:input.operationId,p_execution_id:input.executionId,p_payload_hash:input.payloadHash});
+ expect(()=>wallet.begin({...execution,userId:'invalid'})).toThrow();
 });

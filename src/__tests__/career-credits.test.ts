@@ -20,32 +20,13 @@ function workerWithRpc(rpcImpl: (fn: string, args?: Record<string, unknown>) => 
 }
 
 describe("Career AI credit RPCs", () => {
-  it.each([true, false])("syncs decimal snapshots and only records confirmed acknowledgement=%s", async (accepted) => {
+  it("does not dispatch retired credit balance snapshots", async () => {
     const queries: string[] = [];
-    const updates: Array<Record<string, unknown>> = [];
-    vi.mocked(db).mockReturnValue({
-      rpc: async (name: string) => name === "career_credit_balance_json"
-        ? {ok: true, granted_credits: "30.000000000000", spent_credits: "0.123456789012", revision: 8}
-        : 0,
-      query: async (path: string) => {
-        queries.push(path);
-        return path.startsWith("ai_credit_sync_outbox") ? [{id: "out-1", account_id: "acct-1", attempts: 2}] : [];
-      },
-      queryOne: async () => ({id: "acct-1", user_id: "u-1", product_id: "prod-1", scope: "career_ai", spent_credits: 0.123456789012}),
-      update: async (table: string, _filter: unknown, values: Record<string, unknown>) => { if(table === "ai_credit_sync_outbox") updates.push(values); },
-    } as never);
-    const fetchMock = vi.fn(async (url: string, options: RequestInit) => {
-      expect(url).toBe("https://app.test/sync/credit-balance");
-      expect(JSON.parse(options.body as string).data.account).toMatchObject({spent_credits: "0.123456789012", revision: 8});
-      return accepted ? Response.json({success: true}) : new Response("<html>SPA fallback</html>");
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    try {
-      const worker = new SsoWorker(mockCtx, {...mockEnv, SKILLPASSPORT_URL: "https://app.test", INTERNAL_WEBHOOK_SECRET: "test-secret"} as Env);
-      await worker.scheduled({} as ScheduledEvent);
-      expect(queries.some(q => q.includes("attempts=lt.10"))).toBe(true);
-      expect(updates).toContainEqual(expect.objectContaining({status: accepted ? "sent" : "failed", attempts: 3}));
-    } finally { vi.unstubAllGlobals(); }
+    vi.mocked(db).mockReturnValue({ rpc: async () => 0, query: async (path: string) => { queries.push(path); return []; },
+      update: async () => undefined } as never);
+    const worker = new SsoWorker(mockCtx, mockEnv);
+    await worker.scheduled({} as ScheduledEvent);
+    expect(queries.some(path => path.includes('ai_credit_sync_outbox'))).toBe(false);
   });
 
   beforeEach(() => {
@@ -62,32 +43,9 @@ describe("Career AI credit RPCs", () => {
     expect(await worker.getCareerCredits("u-1")).toEqual(balance);
   });
 
-  it("beginCareerOperation maps fields to SQL args and requires all identity", async () => {
-    const admitted = { ok: true, duplicate: false, account_id: "a", operation_record_id: "op", policy_id: "p" };
-    const worker = workerWithRpc(async (fn, args) => {
-      expect(fn).toBe("begin_career_operation");
-      expect(args).toMatchObject({
-        p_user_id: "u-1", p_operation_id: "turn-1", p_execution_id: "ex-1",
-        p_session_id: "sess-1", p_action: "careerTalentStrategist.chat", p_payload_hash: "h",
-      });
-      return admitted;
-    });
-    const res = await worker.beginCareerOperation({
-      userId: "u-1", operationId: "turn-1", executionId: "ex-1",
-      sessionId: "sess-1", action: "careerTalentStrategist.chat", payloadHash: "h",
-    });
-    expect(res).toEqual(admitted);
-    await expect(worker.beginCareerOperation({
-      userId: "", operationId: "t", executionId: "e", sessionId: "s", action: "a", payloadHash: "h",
-    })).rejects.toThrowError(/required/);
-  });
-
-  it("passes denial payloads through untouched for worker-side mapping", async () => {
-    const denied = { ok: false, error: "EXHAUSTED", spent_credits: "30", granted_credits: "30" };
-    const worker = workerWithRpc(async () => denied);
-    expect(await worker.beginCareerOperation({
-      userId: "u-1", operationId: "t", executionId: "e", sessionId: "s", action: "a", payloadHash: "h",
-    })).toEqual(denied);
+  it("does not expose the retired legacy admission RPC", () => {
+    const worker = workerWithRpc(async () => { throw new Error('Must not call legacy admission'); });
+    expect('beginCareerOperation' in worker).toBe(false);
   });
 
   it("settleCareerInvocation defaults cost_state to resolved and validates input", async () => {

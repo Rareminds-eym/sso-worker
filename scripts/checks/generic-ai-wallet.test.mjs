@@ -35,9 +35,12 @@ before(async () => {
   db = new PGlite();
   await db.exec(`CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;
     CREATE TABLE public.users(id uuid PRIMARY KEY); CREATE TABLE public.products(id uuid PRIMARY KEY, code text UNIQUE);`);
-  for (const file of ['20270328020001_ai_credit_schema.sql', '20270328020008_credit_policy_terms_immutable.sql',
+  for (const file of ['20270328020001_ai_credit_schema.sql', '20270328020002_ai_credit_functions.sql',
+    '20270328020003_career_balance_product_id.sql', '20270328020004_credit_hardening.sql',
+    '20270328020005_credit_canonical_product.sql', '20270328020006_credit_pending_admission.sql',
+    '20270328020007_credit_cancelled_recovery.sql', '20270328020008_credit_policy_terms_immutable.sql',
     '20270328020009_generic_ai_wallet.sql', '20270328020010_generic_ai_wallet_functions.sql',
-    '20270328020011_generic_ai_wallet_legacy_transfer.sql']) {
+    '20270328020011_generic_ai_wallet_legacy_transfer.sql', '20270328020012_ai_wallet_balance_snapshot.sql', '20270328020013_ai_wallet_execution_billing.sql', '20270328020014_skillpassport_shared_ai_funding.sql']) {
     await db.exec(read(`supabase/migrations/${file}`));
   }
 });
@@ -49,6 +52,17 @@ beforeEach(async () => {
   await db.query('INSERT INTO public.ai_credit_wallet_settings(product_id,starter_credits) VALUES($1,30)', [product]);
   await db.query('INSERT INTO public.ai_credit_policies(id,product_id,scope,markup_percent,usd_per_credit,active) VALUES($1,$2,$3,0,0.01,true)', [conversion,product,'generic-test']);
   await policy('shared');
+});
+
+test('balance display never grants credits and reads isolated balances without mutating revisions', async () => {
+  const snapshot = async (subject=user) => (await db.query('SELECT get_ai_wallet_balance($1,$2) AS value', [subject,product])).rows[0].value;
+  assert.deepEqual((await snapshot()).accounts, []);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM ai_credit_ledger')).rows[0].n, 0);
+  const initialized = await get();
+  assert.deepEqual((await snapshot()).accounts, initialized.accounts);
+  assert.deepEqual((await snapshot(user2)).accounts, []);
+  assert.deepEqual((await snapshot()).accounts, initialized.accounts);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM ai_credit_ledger')).rows[0].n, 1);
 });
 
 test('one 30-credit shared starter grant survives retries and a later starter amount change', async () => {
@@ -233,6 +247,7 @@ test('browser roles cannot execute wallet functions or read new accounting table
   for(const role of ['anon','authenticated']) {
     await db.exec(`SET ROLE ${role}`);
     await assert.rejects(call('get_ai_wallet',[user,product]), /permission denied/);
+    await assert.rejects(call('get_ai_wallet_balance',[user,product]), /permission denied/);
     await assert.rejects(db.query('SELECT * FROM ai_credit_wallet_operations'), /permission denied/);
     await db.exec('RESET ROLE');
   }
@@ -253,4 +268,136 @@ test('recovery snapshots expose pending invocation identity only for the matchin
   assert.equal(snapshot.invocations[0].state,'dispatched');
   assert.equal((await call('get_ai_wallet_operation',[user2,product,'op'])).error,'NO_OPERATION');
   assert.equal((await call('get_ai_wallet_operation',[user,id(98),'op'])).error,'NO_OPERATION');
+});
+
+const beginExecution = (op='runtime',who=user,feat=feature) => call('begin_ai_wallet_execution',[who,product,feat,op,`execution:${op}`,'hash']);
+async function expandable(mode='shared') {
+ await db.query('UPDATE ai_credit_funding_policies SET active=false WHERE product_id=$1 AND feature_key=$2',[product,feature]);
+ await db.query("INSERT INTO ai_credit_funding_policies(product_id,feature_key,mode,conversion_policy_id,active,reservation_credits,expand_on_settlement) VALUES($1,$2,$3,$4,true,1,true)",[product,feature,mode,conversion]);
+}
+test('execution admission pins a provisional hold and is idempotent across policy rotation',async()=>{
+ await expandable();const first=await beginExecution();assert.equal(first.ok,true);
+ assert.equal((await get()).accounts[0].reserved_credits,'1.000000000000');
+ await policy('shared');const repeat=await beginExecution();assert.equal(repeat.duplicate,true);assert.equal(repeat.operation_record_id,first.operation_record_id);
+ assert.equal((await call('begin_ai_wallet_execution',[user,product,feature,'runtime','other-execution','hash'])).error,'IDENTITY_CONFLICT');
+});
+test('settlement expands a provisional hold atomically and charges verified cost once',async()=>{
+ await expandable();const op=(await beginExecution()).operation_record_id;await resolve(op,61,'0.025');
+ assert.equal((await finalize(op)).credits_used,'2.500000000000');assert.equal((await finalize(op)).duplicate,true);
+ const a=(await get()).accounts[0];assert.equal(a.spent_credits,'2.500000000000');assert.equal(a.reserved_credits,'0.000000000000');
+ assert.equal(a.available_credits,'27.500000000000');
+});
+test('unfunded expansion stays pending without overdrawing and can recover after other holds release',async()=>{
+ await expandable();const op=(await beginExecution()).operation_record_id;const other=(await reserve('29','other')).operation_record_id;
+ await resolve(op,62,'0.02');assert.equal((await finalize(op)).error,'RESERVATION_EXCEEDED');
+ assert.equal((await get()).accounts[0].spent_credits,'0.000000000000');assert.equal((await get()).accounts[0].reserved_credits,'30.000000000000');
+ await finalize(other,true);assert.equal((await finalize(op)).credits_used,'2.000000000000');
+});
+test('combined expansion preserves dedicated-first charging and feature-only never borrows shared',async()=>{
+ await expandable('combined');await grant(`feature:${feature}`,'1.5','feature-grant');
+ const op=(await beginExecution()).operation_record_id;await resolve(op,63,'0.03');await finalize(op);
+ const accounts=(await get()).accounts;assert.equal(accounts.find(a=>a.scope===`feature:${feature}`).spent_credits,'1.500000000000');
+ assert.equal(accounts.find(a=>a.scope==='ai_shared').spent_credits,'1.500000000000');
+ await expandable('feature_specific');assert.equal((await beginExecution('dedicated-empty')).error,'EXHAUSTED');
+});
+test('admission accepts a fractional remainder and denies exhausted or unsupported features',async()=>{
+ await expandable();await reserve('29.75','occupied');const admitted=await beginExecution();assert.equal(admitted.ok,true);
+ assert.equal((await get()).accounts[0].available_credits,'0.000000000000');assert.equal((await beginExecution('exhausted')).error,'EXHAUSTED');
+ assert.equal((await beginExecution('unsupported',user,'unregistered')).error,'NO_FUNDING_POLICY');
+});
+test('new execution migrates only the remaining legacy balance and Career projection uses shared reservations',async()=>{
+ await db.query("UPDATE products SET code='skillpassport' WHERE id=$1",[product]);
+ await db.query("UPDATE ai_credit_wallet_settings SET legacy_scopes=ARRAY['career_ai'] WHERE product_id=$1",[product]);
+ await db.query("INSERT INTO user_ai_credit_accounts(user_id,product_id,scope,granted_credits,spent_credits) VALUES($1,$2,'career_ai',30,7)",[user,product]);
+ const op=await beginExecution();assert.equal(op.ok,true);
+ const balance=await call('get_career_credits',[user]);assert.equal(balance.scope,'ai_shared');assert.equal(balance.granted_credits,'23.000000000000');
+ assert.equal(balance.remaining_credits,'22.000000000000');assert.equal(balance.reserved_credits,'1.000000000000');
+ await beginExecution();assert.equal((await call('get_career_credits',[user])).granted_credits,'23.000000000000');
+});
+test('the new execution API remains inaccessible to browser database roles',async()=>{
+ for(const role of ['anon','authenticated']){await db.exec(`SET ROLE ${role}`);await assert.rejects(beginExecution(),/permission denied/);await db.exec('RESET ROLE');}
+});
+
+
+test('retiring display sync preserves history and prevents new projection rows without changing wallet settlement', async () => {
+  await get();
+  const original = (await db.query('SELECT count(*)::int AS n FROM ai_credit_sync_outbox')).rows[0].n;
+  assert.ok(original > 0);
+  const balanceBefore = (await get()).accounts[0];
+  await db.exec(read('supabase/migrations/20270328020015_retire_ai_balance_cache_sync.sql'));
+  assert.equal((await db.query("SELECT count(*)::int AS n FROM ai_credit_sync_outbox WHERE status='retired'")).rows[0].n, original);
+  assert.deepEqual((await get()).accounts[0], balanceBefore);
+  const operation = await reserve('2', 'post-retirement');
+  await resolve(operation.operation_record_id, 100, '0.01');
+  assert.equal((await finalize(operation.operation_record_id)).credits_used, '1.000000000000');
+  assert.equal((await get()).accounts[0].available_credits, '29.000000000000');
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM ai_credit_sync_outbox')).rows[0].n, original);
+});
+
+test('archive removes display dependencies, preserves history and settles without the old public table', async () => {
+  const migration = read('supabase/migrations/20270328020016_archive_retired_credit_display.sql');
+  const history = (await db.query('SELECT * FROM public.ai_credit_sync_outbox ORDER BY id')).rows;
+  const before = (await get()).accounts;
+  const aclBefore = (await db.query("SELECT oid::regprocedure::text AS name, proacl::text AS acl FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname IN ('grant_ai_wallet_credits','finalize_ai_wallet_operation','settle_career_invocation') ORDER BY name")).rows;
+  await db.exec(migration);
+  assert.equal((await db.query("SELECT to_regclass('public.ai_credit_sync_outbox') IS NULL AS absent")).rows[0].absent,true);
+  assert.deepEqual((await db.query('SELECT * FROM ai_credit_archive.ai_credit_sync_outbox ORDER BY id')).rows,history);
+  assert.deepEqual((await get()).accounts,before);
+  assert.deepEqual((await db.query("SELECT oid::regprocedure::text AS name, proacl::text AS acl FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname IN ('grant_ai_wallet_credits','finalize_ai_wallet_operation','settle_career_invocation') ORDER BY name")).rows,aclBefore);
+  assert.equal((await db.query("SELECT count(*)::int AS n FROM pg_proc p WHERE p.pronamespace='public'::regnamespace AND p.prokind='f' AND p.prosrc LIKE '%public.ai_credit_sync_outbox%'")).rows[0].n,0);
+  const op = await reserve('2','after-archive');
+  await resolve(op.operation_record_id,101,'0.01');
+  assert.equal((await finalize(op.operation_record_id)).credits_used,'1.000000000000');
+  assert.equal((await get()).accounts[0].available_credits,'29.000000000000');
+  for (const role of ['anon','authenticated','service_role']) {
+    await db.exec(`SET ROLE ${role}`);
+    await assert.rejects(db.query('SELECT * FROM ai_credit_archive.ai_credit_sync_outbox'),/permission denied/);
+    await db.exec('RESET ROLE');
+  }
+});
+
+test('SkillPassport cache archive preserves snapshots and removes its unused guard',async()=>{
+  const app = new PGlite();
+  try {
+    await app.exec('CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role; CREATE TABLE public.users(id uuid PRIMARY KEY);');
+    for(const file of ['20270411000006_credit_accounts_cache.sql','20270411000007_credit_cache_monotonic.sql']) {
+      await app.exec(readFileSync(new URL(`../../../skillpassport/supabase/migrations/${file}`,import.meta.url),'utf8'));
+    }
+    await app.query('INSERT INTO users(id) VALUES($1)',[user]);
+    await app.query("INSERT INTO user_ai_credit_accounts_cache(id,user_id,product_id,granted_credits,spent_credits) VALUES($1,$2,$3,30,7)",[id(900),user,product]);
+    const snapshot=(await app.query('SELECT * FROM user_ai_credit_accounts_cache')).rows;
+    await app.exec(readFileSync(new URL('../../../skillpassport/supabase/migrations/20270411000009_archive_retired_credit_cache.sql',import.meta.url),'utf8'));
+    assert.deepEqual((await app.query('SELECT * FROM ai_credit_archive.user_ai_credit_accounts_cache')).rows,snapshot);
+    assert.equal((await app.query("SELECT to_regclass('public.user_ai_credit_accounts_cache') IS NULL AS absent")).rows[0].absent,true);
+    assert.equal((await app.query("SELECT to_regprocedure('public.guard_credit_cache_revision()') IS NULL AS absent")).rows[0].absent,true);
+    for(const role of ['anon','authenticated','service_role']) {
+      await app.exec(`SET ROLE ${role}`);
+      await assert.rejects(app.query('SELECT * FROM ai_credit_archive.user_ai_credit_accounts_cache'),/permission denied/);
+      await app.exec('RESET ROLE');
+    }
+  } finally { await app.close(); }
+});
+
+test('voice embedding funding reuses the voice wallet policy and verified zero cost releases its hold',async()=>{
+  await db.query("UPDATE products SET code='skillpassport' WHERE id=$1",[product]);
+  await policy('shared','facilitator.voice_chat');
+  const before=(await get()).accounts;
+  const migration=read('supabase/migrations/20270328020017_voice_embedding_funding.sql');
+  await db.exec(migration);await db.exec(migration);
+  assert.deepEqual((await get()).accounts,before);
+  assert.equal((await db.query("SELECT count(*)::int AS n FROM ai_credit_funding_policies WHERE feature_key='facilitator.voice_embedding' AND active")).rows[0].n,1);
+  const operation=await call('begin_ai_wallet_execution',[user,product,'facilitator.voice_embedding','voice-embedding','voice-embedding-execution','hash']);
+  assert.equal(operation.ok,true);
+  assert.equal((await get()).accounts[0].reserved_credits,'1.000000000000');
+  assert.equal((await invocation(operation.operation_record_id,id(102),'prepared')).ok,true);
+  assert.equal((await invocation(operation.operation_record_id,id(102),'dispatched')).ok,true);
+  assert.equal((await finalize(operation.operation_record_id)).error,'PENDING_COST');
+  assert.equal((await invocation(operation.operation_record_id,id(102),'resolved','openrouter:gen-zero','0')).ok,true);
+  assert.equal((await finalize(operation.operation_record_id)).credits_used,'0.000000000000');
+  assert.equal((await get()).accounts[0].available_credits,'30.000000000000');
+  assert.equal((await get()).accounts[0].reserved_credits,'0.000000000000');
+  const paid=await call('begin_ai_wallet_execution',[user,product,'facilitator.voice_embedding','paid-voice-embedding','paid-voice-embedding-execution','hash']);
+  await resolve(paid.operation_record_id,103,'0.002');
+  assert.equal((await finalize(paid.operation_record_id)).credits_used,'0.200000000000');
+  assert.equal((await get()).accounts[0].available_credits,'29.800000000000');
 });
