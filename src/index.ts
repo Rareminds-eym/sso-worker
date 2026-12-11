@@ -1273,6 +1273,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     // determine conversion. New callers send the captured minor amount directly.
     if (!addonId && data.feature_key) {
       const addon = await this.getAddonByFeatureKey(data.feature_key);
+      if (!addon) throw new Error('Captured purchase catalog entry is unavailable');
       const option = addon.billing_options?.find(
         (entry: { billing_period: string }) =>
           entry.billing_period === data.billing_period,
@@ -2448,6 +2449,8 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     const { performGetAddonByFeatureKey } = await import("./routes/addon-catalog");
     const result = await performGetAddonByFeatureKey(this.env, featureKey);
 
+    // Catalog absence is an expected lookup result, not an RPC transport error.
+    if (result.status === 404) return null;
     if (result.error) {
       const err = new Error(result.error);
       (err as any).status = result.status || (result.error.toLowerCase().includes("not found") ? 404 : 500);
