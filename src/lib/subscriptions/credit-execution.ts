@@ -3,7 +3,7 @@ import { errors } from 'jose';
 import type { Env } from '../../types';
 import { db } from '../db';
 import { verifyAccessToken } from '../jwt';
-import { readPublicationRows, readSubscriptionLifecycleRows, subscriptionLifecycleFrom, verifyLifecyclePublication, commitSubscriptionLifecycle, readSubscriptionLifecyclePayment, readSubscriptionLifecycleReplay } from './lifecycle-persistence';
+import { readPublicationRows, readRevisionLineage, readSubscriptionLifecycleRows, subscriptionLifecycleFrom, verifyLifecyclePublication, commitSubscriptionLifecycle, readSubscriptionLifecyclePayment, readSubscriptionLifecycleReplay } from './lifecycle-persistence';
 import { evaluateSubscriptionAccess, type LifecycleCapture, type LifecycleQuote, type LifecycleSettlement, type LifecycleApproval } from './lifecycle';
 import { preparePublishedIncludedCreditOccurrence } from './publication';
 import { validatePlanAuthoringSnapshot } from './authoring-context';
@@ -508,13 +508,20 @@ export async function executeSubscriptionLifecycle(env: Env, token: unknown, pro
     if (canonical.productId !== context.productId || canonical.id !== rows[0].plan_id) throw new Error('Published target product differs');
     publishedRevisions.set(id, { planId: uuid(rows[0].plan_id, 'lifecycle.target.plan'), revisionId: id, productId: context.productId });
   }
+  // Approved changes into an earlier revision of a target's plan also approve the target.
+  // Only upgrades (to the paid quote revision) and downgrades (to the request target) are checked.
+  const revisionLineage = new Map<string, readonly string[]>();
+  const checked = operation === 'upgrade' ? quotes.values().next().value?.revisionId
+    : operation === 'downgrade' && request.targetRevisionId !== undefined ? uuid(request.targetRevisionId, 'lifecycle.target') : undefined;
+  const checkedRevision = checked === undefined ? undefined : publishedRevisions.get(checked);
+  if (checkedRevision) revisionLineage.set(checkedRevision.revisionId, await readRevisionLineage(context.database, checkedRevision.planId, checkedRevision.revisionId));
   // No approval owner exists for this path (WS6: approval branches removed).
   // Suspend/reactivate proceed without approval evidence; the empty map means
   // a fabricated approvalId can never resolve to anything.
   // Paid evidence above must already exist in the completed payment owner's records.
   const domain = {
     now, actorId: context.actorId, subject: context.subject, allowedOperations: new Set([operation]),
-    quotes, settlements, captures, approvals: new Map<string, LifecycleApproval>(), publishedRevisions, revisionChanges: changes,
+    quotes, settlements, captures, approvals: new Map<string, LifecycleApproval>(), publishedRevisions, revisionChanges: changes, revisionLineage,
   };
   return commitSubscriptionLifecycle(context.database, uuid(operationId, 'lifecycle.operationId'), context.state, request, context.policy, domain);
 }

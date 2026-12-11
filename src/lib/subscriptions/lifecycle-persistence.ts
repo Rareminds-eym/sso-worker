@@ -1,7 +1,7 @@
 import { subscriptionEntryEnd } from './entry-validity';
 import type { DbClient } from '../db';
 import { validatePlanAuthoringSnapshot } from './authoring-context';
-import { assertLifecycleCapture, decideSubscriptionLifecycle, parseLifecycleCapture, publishedRevisionChanges, readSubscriptionLifecycleAccess, subscriptionStateFromColumns, validateSubscriptionLifecyclePolicy, type LifecycleCapture, type LifecycleContext, type LifecycleDecision, type LifecycleOperation, type LifecyclePolicy, type LifecycleQuote, type LifecycleSettlement, type LifecycleState } from './lifecycle';
+import { assertLifecycleCapture, decideSubscriptionLifecycle, parseLifecycleCapture, publishedRevisionChanges, revisionLineageFrom, readSubscriptionLifecycleAccess, subscriptionStateFromColumns, validateSubscriptionLifecyclePolicy, type LifecycleCapture, type LifecycleContext, type LifecycleDecision, type LifecycleOperation, type LifecyclePolicy, type LifecycleQuote, type LifecycleSettlement, type LifecycleState } from './lifecycle';
 import { CommerceRejection } from './commerce';
 import { CatalogPersistenceError, validStagingTimestamp } from './repository';
 import { array, choice, integer, invalid, record, text, uuid } from './validation';
@@ -43,6 +43,14 @@ function mirror(row: Record<string, unknown>, state: LifecycleState): void {
     fail('Lifecycle binding differs from existing subscription');
   }
 }
+/** The publication lineage of a plan revision (see `approvedRevisionChange`). One read of the plan's events. */
+export async function readRevisionLineage(database: Database, planId: string, revisionId: string) {
+  const rows = await database.query<{ revision_id: unknown; previous_revision_id: unknown }>(
+    `subscription_plan_publication_events?select=revision_id,previous_revision_id&plan_id=eq.${uuid(planId, 'lineage.planId')}&limit=1000`, undefined, 'json-array');
+  if (!Array.isArray(rows)) fail('Publication lineage unavailable');
+  return revisionLineageFrom(rows, uuid(revisionId, 'lineage.revisionId'));
+}
+
 /** Fetch only: the retained publication event for this plan revision. Validate with `publicationFrom`. */
 export function readPublicationRows(database: Database, state: Pick<LifecycleState, 'planId' | 'revisionId'>) {
   return database.query<Record<string, unknown>>('subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan'
@@ -242,7 +250,10 @@ export async function readSubscriptionLifecycleReplay(database: Database, operat
   }
   const payment = saved.quote === null && saved.settlement === null ? null : paymentEvidence(saved.quote,saved.settlement);
   const capture=saved.capture===undefined?undefined:parseLifecycleCapture(saved.capture);
-  const context: LifecycleContext = {now,actorId:actor,subject:expectedSubject,allowedOperations,quotes:new Map(payment === null ? [] : [[payment.quote.id,payment.quote]]),settlements:new Map(payment === null ? [] : [[payment.settlement.id,payment.settlement]]),captures:new Map(capture===undefined?[]:[[capture.settlementId,capture]]),approvals:new Map(),publishedRevisions:publications,targetPolicies:new Map([[next.revisionId,targetPolicy]]),revisionChanges};
+  // The decision is reconstructed with the same lineage rule it was made with.
+  const revisionLineage = new Map(audit.operation === 'upgrade' || audit.operation === 'downgrade'
+    ? [[next.revisionId, await readRevisionLineage(database, next.planId, next.revisionId)]] : []);
+  const context: LifecycleContext = {now,actorId:actor,subject:expectedSubject,allowedOperations,quotes:new Map(payment === null ? [] : [[payment.quote.id,payment.quote]]),settlements:new Map(payment === null ? [] : [[payment.settlement.id,payment.settlement]]),captures:new Map(capture===undefined?[]:[[capture.settlementId,capture]]),approvals:new Map(),publishedRevisions:publications,targetPolicies:new Map([[next.revisionId,targetPolicy]]),revisionChanges,revisionLineage};
   const identity = commandIdentity(id,state,request,policy,context);
   if (!equal(saved,identity)) fail('Lifecycle replay identity is malformed');
   return receipt(rawReceipt,identity,context);
