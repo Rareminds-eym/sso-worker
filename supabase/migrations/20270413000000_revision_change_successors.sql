@@ -11,8 +11,12 @@
 -- Applied to the paid upgrade quote and to lifecycle commits. Publishing also now refuses a
 -- revision that drops an approval of the revision it replaces.
 -- Function bodies are unchanged apart from these checks.
+--
+-- Apply in timestamp order. Earlier migrations (20261208153341 ... 20270412000000) also define
+-- commit_subscription_lifecycle and issue_subscription_commerce_quote; running one of them after
+-- this file would restore the exact-match checks. Re-apply this file if that ever happens.
 
-CREATE OR REPLACE FUNCTION public.subscription_revision_lineage(p_revision_id uuid)
+CREATE OR REPLACE FUNCTION public.subscription_revision_lineage(p_plan_id uuid, p_revision_id uuid)
  RETURNS uuid[]
  LANGUAGE sql
  STABLE
@@ -21,7 +25,7 @@ CREATE OR REPLACE FUNCTION public.subscription_revision_lineage(p_revision_id uu
 AS $function$
   WITH RECURSIVE lineage(revision_id, plan_id, previous_revision_id, path) AS (
     SELECT e.revision_id, e.plan_id, e.previous_revision_id, ARRAY[e.revision_id]
-      FROM public.subscription_plan_publication_events e WHERE e.revision_id = p_revision_id
+      FROM public.subscription_plan_publication_events e WHERE e.revision_id = p_revision_id AND e.plan_id = p_plan_id
     UNION ALL
     SELECT e.revision_id, e.plan_id, e.previous_revision_id, l.path || e.revision_id
       FROM lineage l JOIN public.subscription_plan_publication_events e
@@ -32,21 +36,21 @@ AS $function$
     FROM lineage WHERE revision_id <> p_revision_id), ARRAY[]::uuid[]);
 $function$;
 
-CREATE OR REPLACE FUNCTION public.subscription_revision_change_approved(p_changes jsonb, p_from jsonb, p_to uuid, p_operation text)
+CREATE OR REPLACE FUNCTION public.subscription_revision_change_approved(p_changes jsonb, p_from jsonb, p_plan_id uuid, p_to uuid, p_operation text)
  RETURNS boolean
  LANGUAGE sql
  STABLE
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'public'
 AS $function$
-  SELECT p_to IS NOT NULL AND jsonb_typeof(p_changes) = 'array' AND EXISTS (
+  SELECT p_to IS NOT NULL AND p_plan_id IS NOT NULL AND jsonb_typeof(p_changes) = 'array' AND EXISTS (
     SELECT 1 FROM jsonb_array_elements(p_changes) change
       WHERE change->'fromRevisionId' = p_from AND change->>'operation' = p_operation
-        AND change->>'toRevisionId' = ANY(public.subscription_revision_lineage(p_to)::text[]));
+        AND change->>'toRevisionId' = ANY(public.subscription_revision_lineage(p_plan_id, p_to)::text[]));
 $function$;
 
-REVOKE ALL ON FUNCTION public.subscription_revision_lineage(uuid) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.subscription_revision_change_approved(jsonb, jsonb, uuid, text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.subscription_revision_lineage(uuid, uuid) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.subscription_revision_change_approved(jsonb, jsonb, uuid, uuid, text) FROM PUBLIC, anon, authenticated;
 
 CREATE OR REPLACE FUNCTION public.commit_subscription_lifecycle(p_identity jsonb, p_decision jsonb)
  RETURNS jsonb
@@ -104,7 +108,7 @@ BEGIN
     AND v_target#>>'{configuration,subscription_lifecycle,billing}' IS DISTINCT FROM 'not_applicable',false);
   -- An approved change into an earlier revision of the target's plan also approves the target.
   IF v_operation IN ('upgrade','downgrade') AND NOT public.subscription_revision_change_approved(
-    p_identity->'revisionChanges', v_state->'revisionId',
+    p_identity->'revisionChanges', v_state->'revisionId', (v_next->>'planId')::uuid,
     (CASE WHEN v_operation='upgrade' THEN p_identity#>>'{quote,revisionId}' ELSE v_request->>'targetRevisionId' END)::uuid, v_operation
   ) THEN RAISE EXCEPTION 'Owner-published transition direction required'; END IF;
   IF public.subscription_lifecycle_state_from_columns(to_jsonb(v_row), v_row.lifecycle_policy) IS DISTINCT FROM v_state OR v_row.lifecycle_policy IS DISTINCT FROM v_policy
@@ -380,7 +384,7 @@ BEGIN
           LATERAL jsonb_array_elements(coalesce(e.canonical_plan#>'{configuration,subscription_revision_changes}','[]'::jsonb)) c
           WHERE e.revision_id IN ((current_state->>'revisionId')::uuid,(p_quote->>'revisionId')::uuid)
             AND e.canonical_plan->'productId'=p_quote->'productId'),'[]'::jsonb),
-          current_state->'revisionId', (p_quote->>'revisionId')::uuid, 'upgrade') THEN RAISE EXCEPTION 'Approved upgrade required'; END IF;
+          current_state->'revisionId', (p_quote->>'planId')::uuid, (p_quote->>'revisionId')::uuid, 'upgrade') THEN RAISE EXCEPTION 'Approved upgrade required'; END IF;
     END IF;
     IF p_quote->>'purpose'='upgrade' AND NOT starts_paid_period THEN
       IF current_state->'periodStartsAt' IS DISTINCT FROM p_quote->'periodStartsAt'

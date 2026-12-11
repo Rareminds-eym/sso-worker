@@ -497,11 +497,6 @@ export async function executeSubscriptionLifecycle(env: Env, token: unknown, pro
     if(verified.capture)captures.set(verified.settlement.id,verified.capture);
     publishedRevisions.set(verified.quote.revisionId, { planId: verified.quote.planId, revisionId: verified.quote.revisionId, productId: verified.quote.productId });
   }
-  // Approved changes into an earlier revision of a target's plan also approve the target.
-  const revisionLineage = new Map<string, readonly string[]>();
-  for (const revision of publishedRevisions.values()) {
-    if (revision.revisionId !== context.state.revisionId) revisionLineage.set(revision.revisionId, await readRevisionLineage(context.database, revision.planId, revision.revisionId));
-  }
   const targets = new Set<string>();
   if (request.targetRevisionId !== undefined) targets.add(uuid(request.targetRevisionId, 'lifecycle.target'));
   if (context.state.scheduledChange) targets.add(context.state.scheduledChange.revisionId);
@@ -512,8 +507,14 @@ export async function executeSubscriptionLifecycle(env: Env, token: unknown, pro
     const canonical = object(rows[0].canonical_plan, 'lifecycle.target');
     if (canonical.productId !== context.productId || canonical.id !== rows[0].plan_id) throw new Error('Published target product differs');
     publishedRevisions.set(id, { planId: uuid(rows[0].plan_id, 'lifecycle.target.plan'), revisionId: id, productId: context.productId });
-    revisionLineage.set(id, await readRevisionLineage(context.database, uuid(rows[0].plan_id, 'lifecycle.target.plan'), id));
   }
+  // Approved changes into an earlier revision of a target's plan also approve the target.
+  // Only upgrades (to the paid quote revision) and downgrades (to the request target) are checked.
+  const revisionLineage = new Map<string, readonly string[]>();
+  const checked = operation === 'upgrade' ? quotes.values().next().value?.revisionId
+    : operation === 'downgrade' && request.targetRevisionId !== undefined ? uuid(request.targetRevisionId, 'lifecycle.target') : undefined;
+  const checkedRevision = checked === undefined ? undefined : publishedRevisions.get(checked);
+  if (checkedRevision) revisionLineage.set(checkedRevision.revisionId, await readRevisionLineage(context.database, checkedRevision.planId, checkedRevision.revisionId));
   // No approval owner exists for this path (WS6: approval branches removed).
   // Suspend/reactivate proceed without approval evidence; the empty map means
   // a fabricated approvalId can never resolve to anything.

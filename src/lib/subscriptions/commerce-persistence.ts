@@ -61,7 +61,8 @@ function paidLifecyclePolicy(configuration: Record<string, unknown>, productId: 
 async function paidTransition(database: Database, stored: Awaited<ReturnType<typeof readSubscriptionLifecycle>>, target: Awaited<ReturnType<typeof published>>, revisionId: string, purpose: 'upgrade' | 'renew') {
   const [source, lineage] = await Promise.all([
     published(database, stored.state.revisionId, stored.state.productId, false, true),
-    readRevisionLineage(database, target.planId, revisionId),
+    // Only an upgrade is checked against approvals; a renewal keeps its revision.
+    purpose === 'upgrade' ? readRevisionLineage(database, target.planId, revisionId) : Promise.resolve(undefined),
   ]);
   const policy = paidLifecyclePolicy(target.configuration, stored.state.productId);
   if (source.purchaseMode === 'free' && stored.policy.billing !== 'not_applicable') fail('Free source requires explicit non-billing lifecycle terms');
@@ -259,7 +260,7 @@ async function settleVerifiedCommercePayment(
           [stored.state.revisionId, { planId: stored.state.planId, revisionId: stored.state.revisionId, productId }],
           [quote.revisionId, { planId: quote.planId, revisionId: quote.revisionId, productId }]]),
         targetPolicies: new Map([[quote.revisionId, transition.policy]]), revisionChanges: transition.changes,
-        revisionLineage: new Map([[quote.revisionId, transition.lineage]])
+        revisionLineage: new Map(transition.lineage ? [[quote.revisionId, transition.lineage]] : [])
       });
     return database.rpc('settle_subscription_commerce_payment', {
       p_identity: identity, p_settlement: settlement, p_order: order, p_payment: payment,
