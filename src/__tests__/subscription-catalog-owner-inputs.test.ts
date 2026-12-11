@@ -80,16 +80,77 @@ describe('approved catalog owner inputs', () => {
     expect(profiles).toHaveLength(catalog.profiles.length);
     for (const source of catalog.profiles) expect(() => compile(source.reference)).not.toThrow();
   });
+
+  it('discloses BRD annual terms and finite-plus-custom limits without granting free assessments or retakes', () => {
+    for (const [reference, expected] of [
+      ['brd:6:4', ['8 full assessments/year', 'Up to 25 courses/LTE tracks/year; additional by add-on']],
+      ['brd:7:4', ['20 admins or custom', '5 assessments/learner/year or custom']],
+      ['brd:8:4', ['Up to 5,000 learners or custom', '50 admins or custom']],
+      ['brd:9:4', ['Custom LTE/course ecosystem and governance', 'Custom dashboards and governance reports']],
+    ] as const) {
+      const source = catalog.profiles.find(profile => profile.reference === reference)!;
+      const saved = profiles.find(profile => profile.reference === reference)!;
+      const { configuration } = resolveCatalogOwnerContract(source, saved, inputs, catalog.currency);
+      expect(configuration.subscription_presentation).toHaveProperty('featureDisclosures',
+        expect.arrayContaining(expected.map(description => expect.objectContaining({ description }))));
+    }
+    const source = catalog.profiles.find(profile => profile.reference === 'brd:6:1')!;
+    const saved = profiles.find(profile => profile.reference === source.reference)!;
+    const { configuration } = resolveCatalogOwnerContract(source, saved, inputs, catalog.currency);
+    expect(configuration.subscription_presentation).not.toHaveProperty('featureDisclosures');
+  });
+  it('publishes exactly the three BRD add-on mappings without enabling excluded base terms', () => {
+    const expected = new Map([
+      ['brd:6:4', 'course_lte_assignments'],
+      ['brd:8:2', 'institution_recruiter_access'],
+      ['brd:9:2', 'lms_api_integration'],
+    ]);
+    for (const source of catalog.profiles) {
+      const saved = profiles.find(profile => profile.reference === source.reference)!;
+      const { configuration } = resolveCatalogOwnerContract(source, saved, inputs, catalog.currency);
+      const key = expected.get(source.reference);
+      if (!key) {
+        expect(configuration.subscription_presentation).not.toHaveProperty('addOnFeatureKeys');
+        continue;
+      }
+      expect(configuration.subscription_presentation).toHaveProperty('addOnFeatureKeys', [key]);
+      expect(compile(source.reference).draft.features.find(feature => feature.key === key))
+        .toMatchObject({ enabled: key === 'course_lte_assignments' });
+    }
+  });
+  it('publishes the mapped Course/LTE preview without enabling the assignment grant', () => {
+    for (const source of catalog.profiles) {
+      const row = source.cells.find(cell => cell.label === 'Course/LTE access');
+      const preview = row?.text === 'Preview only' ? 'preview_only' : row?.text === 'Sample listing view' ? 'sample_listing' : undefined;
+      const saved = profiles.find(profile => profile.reference === source.reference)!;
+      const { configuration } = resolveCatalogOwnerContract(source, saved, inputs, catalog.currency);
+      if (!preview) {
+        expect(configuration.subscription_presentation).not.toHaveProperty('courseLtePreview');
+        continue;
+      }
+      expect(configuration.subscription_presentation).toMatchObject({ courseLtePreview: preview });
+      expect(compile(source.reference).draft.features.find(feature => feature.key === 'course_lte_assignments'))
+        .toMatchObject({ type: 'numeric_limit', enabled: false, limit: { kind: 'finite', value: 0 } });
+    }
+  });
   it('makes institution Starter and Professional self-serve at the advertised floor and keeps Enterprise contact-sales', () => {
     for (const source of catalog.profiles.filter(profile => profile.price.kind === 'starting_at')) {
       const bundle = compile(source.reference);
+      const saved = profiles.find(profile => profile.reference === source.reference)!;
+      const { configuration } = resolveCatalogOwnerContract(source, saved, inputs, catalog.currency);
       if (inputs.selfServeStartingAt.has(source.reference)) {
         expect(bundle.draft.purchaseMode).toBe('self_service');
         expect(bundle.draft.prices).toHaveLength(1);
         expect(bundle.draft.prices[0]).toMatchObject({ amountMinor: source.price.amountMinor, intervalUnit: source.price.intervalUnit, quantityBasis: 'subscription' });
+        expect(configuration.subscription_presentation).not.toHaveProperty('salesStartingPrice');
       } else {
         expect(bundle.draft.purchaseMode).toBe('contact_sales');
         expect(bundle.draft.prices).toEqual([]);
+        expect(configuration.subscription_presentation).toMatchObject({ salesStartingPrice: {
+          amountMinor: source.price.amountMinor, intervalUnit: source.price.intervalUnit,
+          currency: catalog.currency.code, minorUnit: catalog.currency.minorUnit,
+        } });
+        expect(bundle.draft.features.some(grant => grant.type === 'numeric_limit' && grant.limit.kind === 'contract_required' && grant.enabled)).toBe(true);
       }
     }
     expect([...inputs.selfServeStartingAt.keys()].sort()).toEqual(['brd:7:2', 'brd:7:3', 'brd:8:2', 'brd:8:3', 'brd:9:2', 'brd:9:3']);
@@ -113,7 +174,8 @@ describe('approved catalog owner inputs', () => {
     const roles = (configuration.subscription_execution as { operationRoles: Record<string, string[]> }).operationRoles;
     expect(roles.upgrade).toEqual(['owner', 'company_admin']);
     expect(roles.consume).toEqual(['owner', 'company_admin', 'recruiter', 'hr']);
-    for (const operation of ['allocate', 'expire', 'payment_failed', 'suspend', 'reactivate']) expect(roles).not.toHaveProperty(operation);
+    for (const operation of ['allocate', 'expire', 'payment_failed', 'suspend']) expect(roles).not.toHaveProperty(operation);
+    expect(roles.reactivate).toEqual(['owner', 'company_admin']);
     expect((configuration.subscription_commerce as { quoteValidityMs: number }).quoteValidityMs).toBe(inputsJson.quoteValidityMs);
   });
   it('places one contextual BRD section 19 badge per audience and none elsewhere', () => {
@@ -132,6 +194,59 @@ describe('approved catalog owner inputs', () => {
     }
     for (const source of catalog.profiles.filter(profile => profile.section === 6)) {
       for (const rule of compile(source.reference).includedCredits.rules) expect(rule.recipient).toBe('subscriber');
+    }
+  });
+  it('gives the free recruiter invite pool the BRD annual window without changing paid billing periods', () => {
+    const yearly = compile('brd:10:1').includedCredits.rules.filter(rule => rule.cadence.kind === 'yearly');
+    expect(yearly).toHaveLength(1);
+    expect(yearly[0]).toMatchObject({ featureKey: 'candidate_invites', recipient: 'organization',
+      quantity: { kind: 'finite', value: 25 }, cadence: { kind: 'yearly', timePolicyId: inputs.monthlyTimePolicy.id },
+      expiry: { kind: 'allocation_period_end' }, rollover: { kind: 'none' } });
+    expect(compile('brd:10:2').includedCredits.rules.find(rule => rule.featureKey === 'candidate_invites')?.cadence.kind)
+      .toBe('subscription_period');
+    for (const reference of ['brd:10:2', 'brd:10:3', 'brd:10:4']) {
+      const rules = compile(reference).includedCredits.rules.filter(rule => rule.quantity.kind === 'finite' && rule.quantity.value > 0);
+      expect(rules.length).toBeGreaterThan(0);
+      for (const rule of rules) expect(rule.expiry.kind).toBe('allocation_period_end');
+    }
+  });
+  it('publishes one scoped tariff and no numeric quota only for finite positive contact unlock plans', () => {
+    for (const reference of ['brd:10:1', 'brd:10:2', 'brd:10:3', 'brd:10:4', 'brd:10:5']) {
+      const source = catalog.profiles.find(profile => profile.reference === reference)!;
+      const saved = profiles.find(profile => profile.reference === reference)!;
+      const { configuration } = resolveCatalogOwnerContract(source, saved, inputs, catalog.currency);
+      const bundle = compile(reference);
+      const pool = bundle.includedCredits.rules.find(rule => rule.featureKey === 'contact_unlocks')!;
+      const tariffs = (configuration.subscription_execution as { consumptionTariffs: Array<{ actionKey: string }> }).consumptionTariffs
+        .filter(tariff => tariff.actionKey === 'recruiter.contact.unlock');
+      const actions = (configuration.subscription_actions as { bindings: Array<{actionKey: string}> }).bindings;
+      const unlock = actions.find(action => action.actionKey === 'recruiter.contact.unlock');
+      if (pool.quantity.kind !== 'finite' || pool.quantity.value === 0) {
+        expect(tariffs).toEqual([]);
+        expect(unlock).toBeUndefined();
+      } else {
+        expect(tariffs).toEqual([{ actionKey: 'recruiter.contact.unlock', poolKey: pool.poolKey, featureKey: pool.featureKey, ...inputs.contactUnlockTariff }]);
+        expect(unlock).toEqual({ actionKey: 'recruiter.contact.unlock', featureKey: pool.featureKey, mode: 'write' });
+      }
+      expect(actions).toContainEqual(expect.objectContaining({ actionKey: 'recruiter.contact.read' }));
+    }
+  });
+  it('binds job boost only to a resolved positive organization allowance', () => {
+    for (const source of catalog.profiles.filter(profile => profile.cells.some(cell => cell.label === 'Job boost credits'))) {
+      const saved = profiles.find(profile => profile.reference === source.reference)!;
+      const { configuration } = resolveCatalogOwnerContract(source, saved, inputs, catalog.currency);
+      const pool = compile(source.reference).includedCredits.rules.find(rule => rule.featureKey === 'job_boost_credits')!;
+      const actions = (configuration.subscription_actions as { bindings: Array<{actionKey: string}> }).bindings;
+      const tariffs = (configuration.subscription_execution as { consumptionTariffs: Array<{actionKey: string}> }).consumptionTariffs;
+      const action = actions.find(binding => binding.actionKey === 'recruiter.job.boost');
+      const tariff = tariffs.find(binding => binding.actionKey === 'recruiter.job.boost');
+      if (pool.quantity.kind === 'finite' && pool.quantity.value > 0) {
+        expect(action).toEqual({ actionKey: 'recruiter.job.boost', featureKey: pool.featureKey, mode: 'write' });
+        expect(tariff).toEqual({ actionKey: 'recruiter.job.boost', featureKey: pool.featureKey, poolKey: pool.poolKey, ...inputs.jobBoostTariff });
+      } else {
+        expect(action).toBeUndefined();
+        expect(tariff).toBeUndefined();
+      }
     }
   });
   it('binds every monthly credit rule to the approved monthly time policy and refuses a different one', () => {
@@ -164,5 +279,16 @@ describe('approved catalog owner inputs', () => {
     expect(() => compile('brd:10:1', bad({ freeEntry: missingFree }))).toThrow('exactly the free profiles');
     expect(() => compile('brd:10:5', bad({ selfServeStartingAt: { ...inputsJson.selfServeStartingAt, 'brd:6:2': { priceId: '00000000-0000-4000-8000-000000000001' } } }))).not.toThrow();
     expect(() => compile('brd:6:2', bad({ selfServeStartingAt: { ...inputsJson.selfServeStartingAt, 'brd:6:2': { priceId: '00000000-0000-4000-8000-000000000001' } } }))).toThrow('only starting-at');
+  });
+  it('grants learner read-only execution access on educational B2B plans while reserving write/commerce for staff', () => {
+    for (const ref of ['brd:7:2', 'brd:8:2', 'brd:9:2']) {
+      const { configuration } = resolveCatalogOwnerContract(catalog.profiles.find(p => p.reference === ref)!,
+        profiles.find(p => p.reference === ref)!, inputs, catalog.currency);
+      const roles = (configuration.subscription_execution as { operationRoles: Record<string, string[]> }).operationRoles;
+      expect(roles.read).toContain('learner');
+      expect(roles.consume).not.toContain('learner');
+      expect(roles.cancel).not.toContain('learner');
+      expect(roles.upgrade).not.toContain('learner');
+    }
   });
 });

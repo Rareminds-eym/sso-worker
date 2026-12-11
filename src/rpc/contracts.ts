@@ -36,6 +36,7 @@ export interface RpcIdentity {
     readonly organizationId: string;
     readonly roles: readonly string[];
     readonly products: readonly string[];
+    readonly permissions?: readonly string[];
     readonly membershipStatus: MembershipStatus;
     readonly emailVerified: boolean;
     readonly userMetadata?: Readonly<Record<string, JsonValue>>;

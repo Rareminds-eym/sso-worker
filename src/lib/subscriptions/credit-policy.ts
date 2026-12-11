@@ -19,7 +19,7 @@ export interface CreditPolicyRegistry {
 
 export type CreditCadence =
   | { readonly kind: 'activation' | 'purchase' | 'subscription_period' }
-  | { readonly kind: 'monthly'; readonly timePolicyId: string };
+  | { readonly kind: 'monthly' | 'yearly'; readonly timePolicyId: string };
 export type CreditExpiry =
   | { readonly kind: 'subscription_end' | 'allocation_period_end' }
   | { readonly kind: 'after_months'; readonly months: number; readonly timePolicyId: string };
@@ -57,9 +57,9 @@ function reference(value: unknown, path: string, registered: ReadonlySet<string>
 
 function cadence(value: unknown, path: string, registry: CreditPolicyRegistry): CreditCadence {
   const input = record(value, path, ['kind', 'timePolicyId']);
-  const kind = choice(input.kind, `${path}.kind`, ['activation', 'purchase', 'subscription_period', 'monthly']);
-  if (kind === 'monthly') return Object.freeze({ kind, timePolicyId: reference(input.timePolicyId, `${path}.timePolicyId`, registry.timePolicyIds) });
-  if (Object.hasOwn(input, 'timePolicyId')) invalid(path, 'time policy applies only to monthly cadence');
+  const kind = choice(input.kind, `${path}.kind`, ['activation', 'purchase', 'subscription_period', 'monthly', 'yearly']);
+  if (kind === 'monthly' || kind === 'yearly') return Object.freeze({ kind, timePolicyId: reference(input.timePolicyId, `${path}.timePolicyId`, registry.timePolicyIds) });
+  if (Object.hasOwn(input, 'timePolicyId')) invalid(path, 'time policy applies only to a calendar cadence');
   return Object.freeze({ kind });
 }
 
@@ -117,7 +117,7 @@ function rule(
   const allocationCadence = cadence(input.cadence, `${path}.cadence`, registry);
   const allocationExpiry = expiry(input.expiry, `${path}.expiry`, registry);
   if ((funding === 'top_up') !== (allocationCadence.kind === 'purchase')) invalid(`${path}.cadence`, 'top-ups require purchase cadence; included rules cannot use it');
-  if (allocationExpiry.kind === 'allocation_period_end' && !['monthly', 'subscription_period'].includes(allocationCadence.kind)) {
+  if (allocationExpiry.kind === 'allocation_period_end' && !['monthly', 'yearly', 'subscription_period'].includes(allocationCadence.kind)) {
     invalid(`${path}.expiry`, 'period expiry requires a recurring allocation period');
   }
   let expiryApprovalId: string | undefined;

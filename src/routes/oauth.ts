@@ -10,7 +10,7 @@ import { signAccessToken } from "../lib/jwt";
 import { endpointRateLimit } from "../lib/rate-limit";
 import { publishSyncEvent } from "../lib/sync-queue";
 import { validateEmail } from "../lib/validate";
-import { resolveEffectiveRoles } from "../lib/roles";
+import { resolveEffectivePermissions, resolveEffectiveRoles } from "../lib/roles";
 import type { Env, JwtClaims, Membership, OAuthLoginBody, User } from "../types";
 
 /**
@@ -236,11 +236,7 @@ export async function performOAuthLogin(
     family_created_at: new Date().toISOString(),
   });
 
-  const effectiveRoles = resolveEffectiveRoles({
-    claims,
-    userMetadata: authenticatedUser.user_metadata,
-    fallbackRole: "learner",
-  });
+  const effectiveRoles = resolveEffectiveRoles({ claims });
 
   const accessToken = await signAccessToken(
     {
@@ -249,6 +245,7 @@ export async function performOAuthLogin(
       org_id: dbOrgId,
       roles: effectiveRoles,
       products: claims?.products ?? [],
+      permissions: resolveEffectivePermissions({ claims }),
       membership_status: claims?.membership_status ?? "active",
       is_email_verified: true,
       user_metadata: authenticatedUser.user_metadata ?? {},

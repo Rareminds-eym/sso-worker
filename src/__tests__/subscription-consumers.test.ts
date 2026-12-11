@@ -46,6 +46,13 @@ const bundle = () => ({
 });
 let row: Record<string, unknown>, listed: Record<string, unknown>[], pointers: unknown[], event: ReturnType<typeof canonical>, staged: ReturnType<typeof bundle>;
 let blocked: boolean, roles: string[], organizationRows: Record<string, unknown>[];
+/** Phase D mock: plan_role_permissions rows as the backfill migration produces them. */
+function permissionRows(operationRoles: Record<string, string[]>) {
+  const effective = { ...operationRoles };
+  if (!effective.reactivate && effective.cancel) effective.reactivate = effective.cancel;
+  return Object.entries(effective).flatMap(([operation, roles]) =>
+    roles.map(role => ({ permission_key: `subscription.${operation}`, role_id: { name: role } })));
+}
 function selected(path: string, rows: Record<string, unknown>[]) {
   const columns = new URL('https://isolated.invalid/' + path).searchParams.get('select')?.split(',');
   if (!columns) throw new Error('Expected explicit selected owner columns');
@@ -61,7 +68,7 @@ beforeEach(() => {
     product_id: product, plan_id: plan, plan_revision_id: revision, status: 'active', auto_renew: true,
     metadata: { subscription_execution: { audience: 'school', subscriptionEndsAt: now + 2000 } },
     subscription_start_date: new Date(now - 1000).toISOString(), subscription_end_date: new Date(now + 1000).toISOString(),
-    cancelled_at: null, lifecycle_state: state(), lifecycle_policy: policy(), lifecycle_activated_at: new Date(now - 1000).toISOString()
+    cancelled_at: null, lifecycle_version: state().version, trial_ends_at: null, payment_failed_at: null, scheduled_change: null, downgraded_at: null, validity: null, lifecycle_policy: policy(), lifecycle_activated_at: new Date(now - 1000).toISOString()
   };
   listed = [row]; pointers = [{ plan_id: plan, revision_id: revision, plans: { id: plan, product_id: product, is_active: true } }];
   io.rpc.mockImplementation(async (name: string) => {
@@ -73,10 +80,11 @@ beforeEach(() => {
     if (path.startsWith('subscriptions?')) return selected(path, path.includes('&or=') ? listed : [row]);
     if (path.startsWith('organizations?')) return organizationRows;
     if (path.startsWith('subscription_plan_publications?')) return pointers;
+    if (path.startsWith('plan_role_permissions?')) return permissionRows(event.configuration.subscription_execution.operationRoles);
     if (path.startsWith('subscription_plan_publication_events?')) return [{ plan_id: plan, revision_id: revision, canonical_plan: event }];
     if (path.startsWith('subscription_plan_drafts?')) return [{ ...(path.includes('select=id,snapshot') ? { id: revision } : {}), snapshot: staged.draft, included_credits: staged.includedCredits, staged_by: actor, staged_at: new Date(now - 1000).toISOString() }];
     // No processed refund or pending refund freeze exists for this synthetic subscription.
-    if (path.startsWith('subscription_commerce_refunds?') || path.startsWith('subscription_commerce_refund_freezes?')) return [];
+    if (path.startsWith('subscription_operations?') && (path.includes('kind=eq.subscription_commerce_refunds') || path.includes('kind=eq.subscription_commerce_refund_freezes'))) return [];
     throw new Error('Unexpected isolated owner path: ' + path);
   });
 });
@@ -88,21 +96,34 @@ describe('subscription consumer discovery using production owner readers and iso
       schemaVersion: 1, actorId: actor, productId: product, items: [{
         id: subscription, planId: plan,
         productId: product, subject: state().subject, status: 'active', kind: 'initialized', revisionId: revision, version: 1,
-        lifecycleOperations: ['cancel']
-      }], nextCursor: subscription
+        lifecycleOperations: ['cancel', 'reactivate']
+      }], nextCursor: null // A short page is the last page.
     });
     expect(io.rpc).toHaveBeenCalledWith('get_jwt_claims', { p_user_id: actor, p_org_id: organization });
     expect(io.query.mock.calls.some(([path]) => path.includes(`product_id=eq.${product}`) && path.includes(`organization_id.eq.${organization}`)
       && path.includes(`user_id.eq.${actor}`) && path.includes('limit=50'))).toBe(true);
   });
+  it.each([2, 49, 50])('resolves the signed actor once for a %i-row discovery page; only a full page continues', async count => {
+    listed = Array.from({ length: count }, (_, index) => ({ ...row, id: `b0000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}` }));
+    const original = io.query.getMockImplementation()!;
+    io.query.mockImplementation(async (path: string) => {
+      const match = path.startsWith('subscriptions?') && !path.includes('&or=') && listed.find(item => path.includes(`id=eq.${item.id}`));
+      return match ? [match] : original(path);
+    });
+    io.token.mockClear();
+    const result = await listSubscriptionExecutions(env, 'verified-token', product);
+    expect(result.items).toHaveLength(count);
+    expect(result.nextCursor).toBe(count === 50 ? listed[49].id : null);
+    expect(io.token).toHaveBeenCalledTimes(1);
+  });
   it('reports uninitialized own subscriptions without loading or fabricating lifecycle terms', async () => {
-    row.lifecycle_state = null; row.plan_revision_id = null;
+    row.lifecycle_version = null; row.plan_revision_id = null;
     expect((await listSubscriptionExecutions(env, 'verified-token', product)).items[0]).toMatchObject({ kind: 'uninitialized', revisionId: null, version: null, lifecycleOperations: [] });
     expect(io.query.mock.calls.some(([path]) => path.startsWith('subscription_plan_publication_events?'))).toBe(false);
   });
   it('does not substitute a denied initialized row for a legacy subscription', async () => {
     roles = ['revoked_role'];
-    expect(await listSubscriptionExecutions(env, 'verified-token', product)).toMatchObject({ items: [], nextCursor: subscription });
+    expect(await listSubscriptionExecutions(env, 'verified-token', product)).toMatchObject({ items: [], nextCursor: null });
   });
   it('keeps outages visible instead of returning an empty list', async () => {
     event.configuration.subscription_lifecycle.version = 2;
@@ -119,7 +140,7 @@ describe('subscription consumer discovery using production owner readers and iso
     await expect(listSubscriptionExecutions(env, 'verified-token', product)).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
     expect(io.query.mock.calls.some(([path]) => path.startsWith('subscriptions?'))).toBe(false);
   });
-  it('rejects duplicate or backwards cursor data, but continues a short valid page', async () => {
+  it('rejects duplicate or backwards cursor data and ends at an empty page', async () => {
     listed = [row, row];
     await expect(listSubscriptionExecutions(env, 'verified-token', product)).rejects.toThrow('scope or cursor');
     listed = [row];
@@ -128,7 +149,7 @@ describe('subscription consumer discovery using production owner readers and iso
     expect(await listSubscriptionExecutions(env, 'verified-token', product, subscription)).toMatchObject({ items: [], nextCursor: null });
   });
   it('rejects partial initialization and invalid cursor rather than defaulting them', async () => {
-    row.lifecycle_state = null;
+    row.lifecycle_version = null;
     await expect(listSubscriptionExecutions(env, 'verified-token', product)).rejects.toThrow('Incomplete');
     await expect(listSubscriptionExecutions(env, 'verified-token', product, 'bad')).rejects.toThrow();
   });
@@ -143,6 +164,47 @@ describe('subscription consumer discovery using production owner readers and iso
     expect(result.plans[0].presentation).toEqual({ priceLabel: 'starting_at', taxInclusive: false, badge: 'Synthetic badge', copy: null });
     expect(result.tax).toEqual({ kind: 'gst', rateBasisPoints: 1800, priceDisplay: 'exclusive' });
     expect(io.query.mock.calls.some(([path]) => path.startsWith('plans?'))).toBe(false);
+  });
+  it('publishes additional assignment eligibility but rejects a term attached to the wrong grant', async () => {
+    const key = 'course_lte_assignments';
+    staged.draft.features[0].key = key;
+    event.configuration.subscription_publication.requiredFeatureKeys = [key];
+    Object.assign(event.configuration.subscription_presentation, { addOnFeatureKeys: [key] });
+    const features = [{ key, type: 'numeric_limit' }];
+    const result = await listPublishedSubscriptionPlans(env, 'verified-token', product, features);
+    expect(result.plans[0].presentation).toHaveProperty('addOnFeatureKeys', [key]);
+    Object.assign(event.configuration.subscription_presentation, { addOnFeatureKeys: ['lms_api_integration'] });
+    await expect(listPublishedSubscriptionPlans(env, 'verified-token', product, features)).rejects.toThrow('differs from the base grant');
+  });
+  it('discloses a published sales floor without letting it become an executable price', async () => {
+    const salesStartingPrice = { currency: 'TST', minorUnit: 2, amountMinor: 1200, intervalUnit: 'year' };
+    Object.assign(event.configuration.subscription_presentation, { salesStartingPrice });
+    await expect(listPublishedSubscriptionPlans(env, 'verified-token', product, definitions)).rejects.toThrow('display-only');
+    staged.draft.purchaseMode = 'contact_sales';
+    staged.draft.prices = [];
+    const result = await listPublishedSubscriptionPlans(env, 'verified-token', product, definitions);
+    expect(result.plans[0]).toMatchObject({
+      purchaseMode: 'contact_sales', prices: [], presentation: { priceLabel: 'starting_at', salesStartingPrice },
+    });
+    salesStartingPrice.minorUnit = 3;
+    await expect(listPublishedSubscriptionPlans(env, 'verified-token', product, definitions)).rejects.toThrow('registered currency');
+  });
+  it('derives the assessment window from published included-start actions and refuses inconsistent windows', async () => {
+    const key = 'assessment_attempts';
+    staged.draft.features[0].key = key;
+    event.configuration.subscription_publication.requiredFeatureKeys = [key];
+    const base = { actionKey: 'assessment.start', featureKey: key, mode: 'write',
+      quota: { period: 'billing_period', countingEvent: 'assessment_start' } };
+    const category = { ...base, assessmentCategory: 'synthetic_assessment', quota: { ...base.quota } };
+    Object.assign(event.configuration, { subscription_actions: { schemaVersion: 1, bindings: [base, category] } });
+    const features = [{ key, type: 'numeric_limit' }];
+    const result = await listPublishedSubscriptionPlans(env, 'verified-token', product, features);
+    expect(result.plans[0].presentation).toHaveProperty('assessmentQuotaPeriod', 'billing_period');
+    expect(result.plans[0]).not.toHaveProperty('subscription_actions');
+    const legacy = await listPublishedSubscriptionPlans(env, 'verified-token', product, features, undefined, undefined, undefined, false);
+    expect(legacy.plans[0].presentation).not.toHaveProperty('assessmentQuotaPeriod');
+    category.quota.period = 'subscription';
+    await expect(listPublishedSubscriptionPlans(env, 'verified-token', product, features)).rejects.toThrow('assessment allocation window');
   });
   it.each(['inactive', 'foreign_product', 'revision', 'registry', 'coverage', 'presentation', 'tax_display', 'price_label'])('rejects published %s drift', async defect => {
     if (defect === 'presentation') delete (event.configuration as Partial<ReturnType<typeof canonical>['configuration']>).subscription_presentation;
@@ -219,7 +281,8 @@ describe('bounded published catalog reads', () => {
     events.reverse(); drafts.reverse();
     const page = await listPublishedSubscriptionPlans(env, 'verified-token', product, definitions);
     expect(page.plans.map(item => item.plan.id)).toEqual(entries.map(item => item.pointer.plan_id));
-    expect(page.nextCursor).toBe(entries.at(-1)!.pointer.plan_id);
+    // Only a full page can have a successor.
+    expect(page.nextCursor).toBe(count === 50 ? entries.at(-1)!.pointer.plan_id : null);
     const paths = io.query.mock.calls.map(([path]) => String(path)).filter(path => path.startsWith('subscription_plan_'));
     expect(paths).toHaveLength(3);
     const eventQuery = new URL('https://isolated.invalid/' + paths[1]);
@@ -257,11 +320,11 @@ describe('bounded published catalog reads', () => {
     const page = await listPublishedSubscriptionPlans(env, 'verified-token', product, definitions);
     expect(page.plans.map(item => item.revisionId)).toEqual(entries.map(item => item.pointer.revision_id));
   });
-  it('continues filtered pages and terminates only at an empty pointer page', async () => {
-    const { entries } = catalogPage(2);
+  it('continues a full filtered page and terminates at a short pointer page', async () => {
+    const { entries } = catalogPage(50);
     organizationRows = [{ id: organization, metadata: { organization_type: 'company' } }];
     const page = await listPublishedSubscriptionPlans(env, 'verified-token', product, definitions);
-    expect(page.plans).toEqual([]); expect(page.nextCursor).toBe(entries[1].pointer.plan_id);
+    expect(page.plans).toEqual([]); expect(page.nextCursor).toBe(entries[49].pointer.plan_id);
     pointers = [];
     const calls = io.query.mock.calls.length;
     expect(await listPublishedSubscriptionPlans(env, 'verified-token', product, definitions, page.nextCursor)).toMatchObject({ plans: [], nextCursor: null });

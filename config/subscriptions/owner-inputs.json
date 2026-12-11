@@ -2,6 +2,8 @@
   "schemaVersion": 1,
   "source": ".kiro/specs/subscription-entitlement-completion (user decisions 2026-11-20/21)",
   "quoteValidityMs": 1800000,
+  "contactUnlockTariff": { "amount": 1, "spendingOrder": "expires_first" },
+  "jobBoostTariff": { "amount": 1, "spendingOrder": "expires_first" },
   "paidLifecycle": {
     "id": "ed485367-7184-4e63-ace1-06682caa1301",
     "version": 1,
@@ -10,8 +12,8 @@
     "paymentFailureRestrictedMs": 1296000000,
     "paymentFailureAfterAccess": "read_only",
     "paymentRetryOffsetsMs": [86400000, 259200000, 604800000],
-    "suspensionApprovalRequired": true,
-    "reactivationApprovalRequired": true
+    "suspensionApprovalRequired": false,
+    "reactivationApprovalRequired": false
   },
   "upgradePaths": {
     "brd:6:1": ["brd:6:2", "brd:6:3", "brd:6:4"],
@@ -41,8 +43,8 @@
     "paymentFailureRestrictedMs": null,
     "paymentFailureAfterAccess": null,
     "paymentRetryOffsetsMs": [],
-    "suspensionApprovalRequired": true,
-    "reactivationApprovalRequired": true
+    "suspensionApprovalRequired": false,
+    "reactivationApprovalRequired": false
   },
   "monthlyTimePolicy": {
     "id": "e0db0723-1e80-43d2-9dcc-604b86d96c6c",
@@ -124,7 +126,8 @@
     "upgrade",
     "renew",
     "downgrade",
-    "cancel"
+    "cancel",
+    "reactivate"
   ],
   "memberOperations": [
     "read",
@@ -134,8 +137,7 @@
     "allocate": "Task 16 scheduled allocation runner",
     "expire": "Task 29 lifecycle runner",
     "payment_failed": "Task 30 payment failure handling",
-    "suspend": "Task 40 approvals",
-    "reactivate": "Task 40 approvals"
+    "suspend": "Task 40 approvals"
   },
   "freeEntry": {
     "brd:6:1": {

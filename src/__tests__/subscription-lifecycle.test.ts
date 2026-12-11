@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { CommerceRejection } from '../lib/subscriptions/commerce';
 import { CatalogValidationError } from '../lib/subscriptions/validation';
 import { decideSubscriptionLifecycle, evaluateSubscriptionAccess, readSubscriptionLifecycleAccess, type LifecycleContext, type LifecycleOperation, type LifecyclePolicy, type LifecycleQuote, type LifecycleSettlement, type LifecycleState } from '../lib/subscriptions/lifecycle';
 
@@ -51,17 +52,15 @@ describe('policy-driven subscription lifecycle decisions', () => {
   }
   it.each([false, true])('cancels an explicit non-billing offer with read-only access (perpetual=%s)', perpetual => {
     const f = nonBilling('cancel', perpetual);
-    expect(f.decide()).toMatchObject({ access: 'read_only', retryAt: [], next: { status: 'cancelled', renewalEnabled: false } });
+    expect(f.decide()).toMatchObject({ access: 'read_only', next: { status: 'cancelled', renewalEnabled: false } }); expect(f.decide()).not.toHaveProperty('retryAt');
   });
   it.each(['renew', 'payment_failed', 'downgrade'] as const)('rejects %s on a non-billing offer', operation => {
     expect(nonBilling(operation).decide).toThrow('inapplicable');
   });
-  it.each(['suspend', 'reactivate'] as const)('requires explicit owner approval for non-billing %s', operation => {
+  it.each(['suspend', 'reactivate'] as const)('allows non-billing %s without owner approval', operation => {
     const f = nonBilling(operation);
     if (operation === 'reactivate') f.state.status = 'paused';
-    expect(f.decide).toThrow();
-    approve(f, operation);
-    expect(f.decide().next.status).toBe(operation === 'suspend' ? 'paused' : 'active');
+    expect(f.decide()).toMatchObject({ next: { status: operation === 'suspend' ? 'paused' : 'active' } });
   });
   it.each([
     { paymentRetryOffsetsMs: [1] }, { paymentFailureRestrictedMs: 1 }, { paymentFailureAfterAccess: 'suspended' },
@@ -171,10 +170,12 @@ describe('policy-driven subscription lifecycle decisions', () => {
     });
     it.each([2000, 2200])('anchors a settled scheduled downgrade at its effective boundary, processed at %i', now => {
       const scheduled = finiteRetention(fixture('downgrade'));
-      const pending = scheduled.decide();
-      expect(pending.access).toBe('full'); expect(pending.next.downgradedAt).toBeNull();
-      expect(evaluateSubscriptionAccess(pending.next, scheduled.policy, 1999)).toBe('full');
-      const f = finiteRetention(renewal(now)); Object.assign(f.state, pending.next);
+      // Scheduling is no longer created by decide(); pre-existing scheduled
+      // rows are still honored when the renewal settles.
+      const pendingState = { ...scheduled.state, scheduledChange: { ...scheduled.target, effectiveAt: 2000 } };
+      expect(evaluateSubscriptionAccess(pendingState, scheduled.policy, 1000)).toBe('full');
+      expect(evaluateSubscriptionAccess(pendingState, scheduled.policy, 1999)).toBe('full');
+      const f = finiteRetention(renewal(now)); Object.assign(f.state, pendingState);
       f.request.expectedVersion = f.state.version;
       Object.assign(f.quote, f.target, { stateVersion: f.state.version });
       Object.assign(f.settlement, { revisionId: f.target.revisionId, stateVersion: f.state.version });
@@ -261,21 +262,13 @@ describe('policy-driven subscription lifecycle decisions', () => {
     Object.assign(f.quote, f.target, { periodStartsAt: 1800 }); f.settlement.revisionId = f.target.revisionId;
     expect(f.decide).toThrow(CatalogValidationError);
   });
-  it.each([[1799, false], [1800, true]] as const)('trial downgrade scheduling and renewal share the effective boundary at %i', (now, effective) => {
-    const scheduled = fixture('downgrade'); scheduled.state.trialEndsAt = 1800;
-    const next = scheduled.decide().next;
-    expect(next.scheduledChange).toEqual({ ...scheduled.target, effectiveAt: 1800 });
-    expect(next.periodEndsAt).toBe(2000);
-    const f = renewal(now); Object.assign(f.state, next);
-    f.request.expectedVersion = next.version;
-    Object.assign(f.quote, f.target, { stateVersion: next.version, periodStartsAt: 1800 });
-    Object.assign(f.settlement, { revisionId: f.target.revisionId, stateVersion: next.version });
-    if (!effective) expect(f.decide).toThrow(CatalogValidationError);
-    else expect(f.decide().next).toMatchObject({ revisionId: f.target.revisionId, scheduledChange: null, trialEndsAt: null, periodStartsAt: 1800 });
+  it('rejects scheduling a trial downgrade for the next renewal', () => {
+    const f = fixture('downgrade'); f.state.trialEndsAt = 1800;
+    expect(f.decide).toThrow(CatalogValidationError);
   });
-  it('schedules downgrade without changing current limits', () => {
-    const f = fixture('downgrade'); const result = f.decide();
-    expect(result.next.revisionId).toBe(f.state.revisionId); expect(result.next.scheduledChange).toEqual({ ...f.target, effectiveAt: 2000 });
+  it('rejects scheduling a downgrade without executing it later', () => {
+    const f = fixture('downgrade');
+    expect(f.decide).toThrow(CatalogValidationError);
   });
   it('applies immediate downgrade only with explicit policy', () => {
     const f = fixture('downgrade'); f.request.timing = 'immediate'; f.policy.immediateDowngradeAllowed = true;
@@ -300,9 +293,9 @@ describe('policy-driven subscription lifecycle decisions', () => {
     const f = fixture('cancel'); f.policy.cancellationAccess = mode;
     expect(f.decide()).toMatchObject({ access: mode === 'until_period_end' ? 'full' : mode, next: { status: 'cancelled', renewalEnabled: false, cancelledAt: 1000, scheduledChange: null } });
   });
-  it('payment failure emits explicit retry instants and restricts access', () => {
+  it('payment failure restricts access without computing a retry schedule', () => {
     const f = fixture('payment_failed');
-    expect(f.decide()).toMatchObject({ access: 'restricted', retryAt: [1025, 1050], next: { paymentFailedAt: 1000 } });
+    expect(f.decide()).toMatchObject({ access: 'restricted', next: { paymentFailedAt: 1000 } });
   });
   it('does not relax a payment suspension when grace would grant restricted access', () => {
     const f = fixture('expire', 2000); f.state.paymentFailedAt = 1800;
@@ -312,7 +305,7 @@ describe('policy-driven subscription lifecycle decisions', () => {
     const f = fixture('cancel', 1200); f.state.paymentFailedAt = 1000;
     expect(f.decide().access).toBe('suspended');
   });
-  it('suspension captures reason/actor/time and requires live approval', () => {
+  it('suspension captures reason/actor/time', () => {
     const f = fixture('suspend'); approve(f, 'suspend');
     expect(f.decide()).toMatchObject({ access: 'suspended', next: { status: 'paused' }, audit: { reason: f.request.reason, actorId: f.context.actorId, at: 1000 } });
   });
@@ -335,9 +328,6 @@ describe('policy-driven subscription lifecycle decisions', () => {
     ['descending retry', f => { f.policy.paymentRetryOffsetsMs = [2, 1]; }],
     ['wrong policy product', f => { f.policy.productId = id(30); }],
     ['absent permission', f => { f.context.allowedOperations = new Set(); }],
-    ['stale state version', f => { f.request.expectedVersion = 1; }],
-    ['stale revision', f => { f.request.expectedRevisionId = id(30); }],
-    ['wrong subscription', f => { f.request.subscriptionId = id(30); }],
     ['wrong request subject', f => { f.request.subject = { ...subject, id: id(30) }; }],
     ['wrong owner subject', f => { f.context.subject = { ...subject, id: id(30) }; }],
     ['same UUID different subject kind', f => { f.request.subject = { ...subject, kind: 'user' }; }],
@@ -373,6 +363,17 @@ describe('policy-driven subscription lifecycle decisions', () => {
     ['cancelled with renewal enabled', f => { f.state.status = 'cancelled'; f.state.cancelledAt = 999; }],
   ];
   it.each(invalidUpgrade)('rejects %s', (_, change) => { const f = fixture(); change(f); expect(f.decide).toThrow(CatalogValidationError); });
+  it.each([
+    ['stale state version', (f: ReturnType<typeof fixture>) => { f.request.expectedVersion = 1; }],
+    ['stale revision', (f: ReturnType<typeof fixture>) => { f.request.expectedRevisionId = id(30); }],
+    ['wrong subscription', (f: ReturnType<typeof fixture>) => { f.request.subscriptionId = id(30); }],
+  ])('rejects %s with a coded state_changed rejection', (_, change) => {
+    const f = fixture(); change(f);
+    let caught: unknown;
+    try { f.decide(); } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(CommerceRejection);
+    expect(caught).toMatchObject({ code: 'state_changed' });
+  });
   it('rejects scheduled revision plan corruption', () => {
     const f = renewal(); f.state.scheduledChange = { ...f.target, planId: id(30), effectiveAt: 2000 }; expect(f.decide).toThrow(CatalogValidationError);
   });
@@ -384,17 +385,28 @@ describe('policy-driven subscription lifecycle decisions', () => {
   it('rejects immediate downgrade without its policy', () => { const f = fixture('downgrade'); f.request.timing = 'immediate'; expect(f.decide).toThrow(CatalogValidationError); });
   it('rejects downgrade without an explicit transition direction', () => { const f = fixture('downgrade'); f.context.revisionChanges = []; expect(f.decide).toThrow(CatalogValidationError); });
   it('rejects overriding a scheduled downgrade', () => { const f = fixture('downgrade'); f.state.scheduledChange = { ...f.target, effectiveAt: 2000 }; expect(f.decide).toThrow(CatalogValidationError); });
-  it.each(['suspend', 'reactivate'] as const)('rejects missing approval for %s', op => { const f = fixture(op); if (op === 'reactivate') f.state.status = 'paused'; expect(f.decide).toThrow(CatalogValidationError); });
-  it.each(['actorId', 'subscriptionId', 'stateVersion', 'operation', 'validUntil', 'subject'] as const)('rejects invalid approval %s', field => {
+  it.each(['suspend', 'reactivate'] as const)('allows %s without approval evidence', op => {
+    const f = fixture(op); if (op === 'reactivate') f.state.status = 'paused';
+    expect(f.decide().next.status).toBe(op === 'suspend' ? 'paused' : 'active');
+  });
+  it.each(['actorId', 'subscriptionId', 'stateVersion', 'operation', 'validUntil', 'subject'] as const)('ignores invalid approval %s', field => {
     const f = fixture('suspend'); approve(f, 'suspend'); const a = f.context.approvals.get(id(12))!;
     const values = { actorId: id(30), subscriptionId: id(30), stateVersion: 1, operation: 'reactivate', validUntil: 1000, subject: { ...subject, id: id(30) } };
-    Object.assign(a, { [field]: values[field] }); expect(f.decide).toThrow(CatalogValidationError);
+    Object.assign(a, { [field]: values[field] }); expect(f.decide().next.status).toBe('paused');
   });
   it('rejects unexpired repeated expiry', () => { const f = fixture('expire', 2100); f.state.status = 'grace_period'; expect(f.decide).toThrow(CatalogValidationError); });
   it('rejects repeated payment failure', () => { const f = fixture('payment_failed'); f.state.paymentFailedAt = 999; expect(f.decide).toThrow(CatalogValidationError); });
-  it('rejects retry timestamp overflow', () => { const f = fixture('payment_failed'); f.policy.paymentRetryOffsetsMs = [Number.MAX_SAFE_INTEGER]; expect(f.decide).toThrow(CatalogValidationError); });
+  it('does not compute retry timestamps from policy offsets (manual follow-up)', () => { const f = fixture('payment_failed'); f.policy.paymentRetryOffsetsMs = [Number.MAX_SAFE_INTEGER]; const decision = f.decide(); expect(decision).toMatchObject({ next: { paymentFailedAt: 1000 } }); expect(decision).not.toHaveProperty('retryAt'); });
   it('rejects cancellation of a suspended account to prevent access restoration', () => { const f = fixture('cancel'); f.state.status = 'paused'; expect(f.decide).toThrow(CatalogValidationError); });
   it('rejects repeat cancellation', () => { const f = fixture('cancel'); f.state.status = 'cancelled'; f.state.cancelledAt = 999; f.state.renewalEnabled = false; expect(f.decide).toThrow(CatalogValidationError); });
   it('rejects reactivation after expiry', () => { const f = fixture('reactivate', 2000); f.state.status = 'paused'; approve(f, 'reactivate'); expect(f.decide).toThrow(CatalogValidationError); });
+  it('reactivates a cancelled subscription inside its paid period and restores renewal', () => {
+    const f = fixture('reactivate'); f.state.status = 'cancelled'; f.state.cancelledAt = 500; f.state.renewalEnabled = false;
+    expect(f.decide()).toMatchObject({ next: { status: 'active', cancelledAt: null, renewalEnabled: true } });
+  });
+  it('rejects reactivating a cancelled subscription after its period ended', () => {
+    const f = fixture('reactivate', 2000); f.state.status = 'cancelled'; f.state.cancelledAt = 500; f.state.renewalEnabled = false;
+    expect(f.decide).toThrow(CatalogValidationError);
+  });
   it('rejects reactivation with unresolved failure', () => { const f = fixture('reactivate'); f.state.status = 'paused'; f.state.paymentFailedAt = 999; approve(f, 'reactivate'); expect(f.decide).toThrow(CatalogValidationError); });
 });
