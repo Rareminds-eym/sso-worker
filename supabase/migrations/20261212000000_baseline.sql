@@ -160,15 +160,17 @@ BEGIN
   IF EXISTS(SELECT 1 FROM public.subscription_operations WHERE kind='subscription_commerce_operations' AND command#>>'{identity,request,kind}'='activate' AND command#>'{evidence,contractId}' IS NOT DISTINCT FROM to_jsonb((c->>'id')::uuid)) THEN RAISE EXCEPTION 'Entry contract already consumed'; END IF;
   start_ms:=extract(epoch FROM (c->>'starts_at')::timestamptz)*1000; end_ms:=extract(epoch FROM (c->>'ends_at')::timestamptz)*1000;
   IF c->>'source_subscription_id' IS NULL THEN
-    IF draft->>'purchaseMode' IS DISTINCT FROM 'free' OR draft->'prices' IS DISTINCT FROM '[]'::jsonb
-      OR publication#>'{configuration,subscription_entry}' IS DISTINCT FROM jsonb_build_object('schemaVersion',1,'validity','owner_contract_required') THEN RAISE EXCEPTION 'Free owner entry unavailable'; END IF;
+    IF NOT public.is_new_hybrid_owner_contract(publication,draft,c->'subject',c->'source_evidence',(c->>'recorded_by')::uuid) AND (draft->>'purchaseMode' IS DISTINCT FROM 'free' OR draft->'prices' IS DISTINCT FROM '[]'::jsonb
+      OR publication#>'{configuration,subscription_entry}' IS DISTINCT FROM jsonb_build_object('schemaVersion',1,'validity','owner_contract_required') ) THEN RAISE EXCEPTION 'Free owner entry unavailable'; END IF;
     IF EXISTS(SELECT 1 FROM public.subscriptions WHERE id=sub OR (product_id=(c->>'product_id')::uuid AND status IN ('active','pending','grace_period','paused')
       AND CASE WHEN organization IS NULL THEN user_id=actor AND is_organization_subscription IS NOT TRUE ELSE organization_id=organization AND is_organization_subscription IS TRUE END)) THEN RAISE EXCEPTION 'Existing subscription requires explicit transition'; END IF;
     INSERT INTO public.subscriptions(id,user_id,organization_id,is_organization_subscription,purchased_by,plan_id,product_id,email,plan_code,plan_type,
       plan_amount,billing_cycle,features,status,auto_renew,subscription_start_date,subscription_end_date,seat_count,metadata)
       VALUES(sub,actor,organization,organization IS NOT NULL,(c->>'recorded_by')::uuid,(publication->>'id')::uuid,(c->>'product_id')::uuid,buyer_email,publication->>'code',draft->>'name',
-        0,'contract',draft->'features','active',false,(c->>'starts_at')::timestamptz,(c->>'ends_at')::timestamptz,(c->>'included_learner_capacity')::integer,
-        jsonb_build_object('subscription_execution',jsonb_build_object('audience',c->>'audience','subscriptionEndsAt',end_ms),'subscription_entry_contract',(c->>'id')::uuid));
+        CASE WHEN draft->>'purchaseMode'='contact_sales' THEN (c#>>'{source_evidence,negotiatedAmount}')::numeric ELSE 0 END,
+        CASE WHEN draft->>'purchaseMode'='contact_sales' THEN c#>>'{source_evidence,billingCycle}' ELSE 'contract' END,
+        CASE WHEN draft->>'purchaseMode'='contact_sales' THEN c#>'{source_evidence,features}' ELSE draft->'features' END,'active',false,(c->>'starts_at')::timestamptz,(c->>'ends_at')::timestamptz,(c->>'included_learner_capacity')::integer,
+        jsonb_build_object('notes',c#>'{source_evidence,notes}','subscription_execution',jsonb_build_object('audience',c->>'audience','subscriptionEndsAt',end_ms),'subscription_entry_contract',(c->>'id')::uuid));
   ELSE
     IF sub<>(c->>'source_subscription_id')::uuid THEN RAISE EXCEPTION 'Negotiated activation must retain existing subscription identity'; END IF;
     SELECT * INTO existing FROM public.subscriptions WHERE id=sub FOR UPDATE;
@@ -645,6 +647,13 @@ BEGIN
       OR quote#>>'{subject,kind}' IS DISTINCT FROM 'organization'
       OR quote#>>'{subject,id}' IS DISTINCT FROM NEW.organization_id::text THEN RAISE EXCEPTION 'Included capacity requires exact purchased organization terms'; END IF;
     revision:=(quote->>'revisionId')::uuid;
+  ELSIF TG_OP='INSERT' AND NEW.metadata ? 'subscription_entry_contract' THEN
+    SELECT (c.command->>'revision_id')::uuid INTO revision FROM public.subscription_operations c
+      WHERE c.kind='subscription_commerce_entry_contracts'
+        AND (c.command->>'id')::uuid=(NEW.metadata->>'subscription_entry_contract')::uuid
+        AND c.command->'subject'=jsonb_build_object('kind','organization','id',NEW.organization_id)
+        AND c.command->>'source_subscription_id' IS NULL;
+    IF revision IS NULL THEN RAISE EXCEPTION 'Exact negotiated entry contract required'; END IF;
   ELSIF NEW.plan_revision_id IS NOT NULL THEN
     revision:=NEW.plan_revision_id;
     IF public.subscription_lifecycle_state_from_columns(to_jsonb(NEW), NEW.lifecycle_policy)->>'revisionId' IS DISTINCT FROM revision::text
@@ -667,7 +676,8 @@ BEGIN
   IF grant_value->>'type' IS DISTINCT FROM 'numeric_limit' OR grant_value->'enabled' IS DISTINCT FROM 'true'::jsonb THEN RAISE EXCEPTION 'Enabled included learner capacity required'; END IF;
   IF grant_value#>>'{limit,kind}'='contract_required' THEN
     SELECT command INTO contract FROM public.subscription_operations c
-      WHERE c.kind='subscription_commerce_entry_contracts' AND (c.command->>'id')::uuid=(NEW.metadata->>'subscription_entry_contract')::uuid AND (c.command->>'source_subscription_id')::uuid=NEW.id
+      WHERE c.kind='subscription_commerce_entry_contracts' AND (c.command->>'id')::uuid=(NEW.metadata->>'subscription_entry_contract')::uuid AND ((c.command->>'source_subscription_id')::uuid=NEW.id OR (c.command->>'source_subscription_id' IS NULL
+          AND public.is_new_hybrid_owner_contract(publication,draft,c.command->'subject',c.command->'source_evidence',(c.command->>'recorded_by')::uuid)))
         AND (c.command->>'revision_id')::uuid=revision AND (c.command->>'product_id')::uuid=NEW.product_id
         AND c.command->'subject'=jsonb_build_object('kind','organization','id',NEW.organization_id);
     IF NOT FOUND OR draft->>'purchaseMode' IS DISTINCT FROM 'contact_sales'
@@ -1895,6 +1905,33 @@ $_$;
 
 
 --
+-- Name: is_new_hybrid_owner_contract("jsonb", "jsonb", "jsonb", "jsonb", "uuid"); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION "public"."is_new_hybrid_owner_contract"("publication" "jsonb", "draft" "jsonb", "subject" "jsonb", "evidence" "jsonb", "actor" "uuid") RETURNS boolean
+    LANGUAGE "sql" STABLE SECURITY DEFINER
+    SET "search_path" TO 'pg_catalog', 'public'
+    AS $$
+  SELECT coalesce(
+    draft->>'purchaseMode'='contact_sales' AND draft->'prices'='[]'::jsonb
+    AND publication#>'{configuration,subscription_entry}'=jsonb_build_object('schemaVersion',1,'validity','owner_contract_required')
+    AND subject->>'kind'='organization'
+    AND evidence->>'activation_source'='admin_grant' AND evidence->>'activatedBy'=actor::text
+    AND jsonb_typeof(evidence->'negotiatedAmount')='number'
+    AND CASE WHEN jsonb_typeof(evidence->'negotiatedAmount')='number' THEN (evidence->>'negotiatedAmount')::numeric>=0 ELSE false END
+    AND evidence->>'billingCycle' IN ('monthly','quarterly','half_yearly','annual','yearly','lifetime')
+    AND jsonb_typeof(evidence->'features')='array'
+    AND EXISTS(SELECT 1 FROM public.subscription_hybrid_offer_adoptions a WHERE a.receipt#>>'{plan,id}'=publication->>'id')
+    AND EXISTS(SELECT 1 FROM public.plans p WHERE p.id=(publication->>'id')::uuid AND p.is_active=true)
+    AND EXISTS(SELECT 1 FROM public.organizations o WHERE o.id=(subject->>'id')::uuid)
+    AND EXISTS(SELECT 1 FROM public.users u WHERE u.id=actor AND u.is_blocked=false AND u.is_email_verified=true)
+    AND public.get_jwt_claims(actor,'00000000-0000-0000-0000-000000000001'::uuid)->>'membership_status'='active'
+    AND (public.get_jwt_claims(actor,'00000000-0000-0000-0000-000000000001'::uuid)->'roles') ?| ARRAY['super_admin','rm_admin']
+  ,false);
+$$;
+
+
+--
 -- Name: issue_subscription_commerce_quote("jsonb", "jsonb", numeric); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2364,8 +2401,8 @@ BEGIN
   IF publication IS NULL OR publication->'productId' IS DISTINCT FROM p_contract->'productId'
     OR (publication->'audiences' ? (p_contract->>'audience')) IS DISTINCT FROM true THEN RAISE EXCEPTION 'Retained contract publication differs'; END IF;
   IF p_contract->'sourceSubscriptionId'='null'::jsonb THEN
-    IF draft->>'purchaseMode' IS DISTINCT FROM 'free' OR draft->'prices' IS DISTINCT FROM '[]'::jsonb
-      OR publication#>'{configuration,subscription_entry}' IS DISTINCT FROM jsonb_build_object('schemaVersion',1,'validity','owner_contract_required') THEN RAISE EXCEPTION 'Free entry requires explicit owner validity'; END IF;
+    IF NOT public.is_new_hybrid_owner_contract(publication,draft,p_contract->'subject',p_contract->'sourceEvidence',p_actor_id) AND (draft->>'purchaseMode' IS DISTINCT FROM 'free' OR draft->'prices' IS DISTINCT FROM '[]'::jsonb
+      OR publication#>'{configuration,subscription_entry}' IS DISTINCT FROM jsonb_build_object('schemaVersion',1,'validity','owner_contract_required') ) THEN RAISE EXCEPTION 'Free entry requires explicit owner validity'; END IF;
   ELSE
     SELECT * INTO source FROM public.subscriptions WHERE subscriptions.id=(p_contract->>'sourceSubscriptionId')::uuid FOR UPDATE;
     IF NOT FOUND OR draft->>'purchaseMode' IS DISTINCT FROM 'contact_sales' OR source.plan_id::text IS DISTINCT FROM publication->>'id'
@@ -8472,6 +8509,13 @@ GRANT ALL ON FUNCTION "public"."initialize_subscription_lifecycle"("p_operation_
 
 REVOKE ALL ON FUNCTION "public"."install_subscription_catalog_candidates"("p_command" "jsonb") FROM PUBLIC;
 GRANT ALL ON FUNCTION "public"."install_subscription_catalog_candidates"("p_command" "jsonb") TO "service_role";
+
+
+--
+-- Name: FUNCTION "is_new_hybrid_owner_contract"("publication" "jsonb", "draft" "jsonb", "subject" "jsonb", "evidence" "jsonb", "actor" "uuid"); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION "public"."is_new_hybrid_owner_contract"("publication" "jsonb", "draft" "jsonb", "subject" "jsonb", "evidence" "jsonb", "actor" "uuid") FROM PUBLIC;
 
 
 --
