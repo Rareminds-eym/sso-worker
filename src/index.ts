@@ -56,6 +56,7 @@ import {
   performListOrganizationsWithSubscriptions,
   performUpdateHybridSubscription,
 } from "./routes/hybrid-subscription";
+import { performCreateCandidateUser } from "./routes/candidate-admission";
 import { checkLearnerSeatAvailability, type SeatAvailability } from "./lib/seat-limit";
 import { performAssignMembershipRole, performCreateMember, performCreateMembership, performRemoveMembershipRole, performUpdateMembershipStatus } from "./routes/membership";
 import {
@@ -1583,6 +1584,13 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     metadata?: Record<string, unknown>;
   }): Promise<{ success: boolean; user_id?: string; temp_password?: string; error?: string; errorCode?: string; sync_warning?: string }> {
     return performCreateLearnerUser(this.env, data);
+  }
+
+  async createCandidateUser(data: {
+    email: string;
+    name: string;
+  }): Promise<{ success: boolean; user_id?: string; temp_password?: string; error?: string; errorCode?: string; sync_warning?: string }> {
+    return performCreateCandidateUser(this.env, data);
   }
 
   async queueBulkLearnerUpload(data: {
