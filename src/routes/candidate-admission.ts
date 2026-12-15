@@ -1,6 +1,7 @@
 import { signupWithFreeEntry } from "../lib/subscriptions/free-entry";
 import { db } from "../lib/db";
 import { buildCandidateInvitationEmail } from "../lib/email-templates";
+import { PLATFORM_ORG_ID } from "../lib/constants";
 import { getErrorMessage } from "../lib/error-utils";
 import { hashPassword } from "../lib/hash";
 import {
@@ -108,100 +109,120 @@ export async function performCreateCandidateUser(
 		// requireVerifiedEmail gate) is read from; the is_email_verified: true
 		// sent in the user.created sync event below only updates
 		// skillpassport's shadow copy, not this one.
-		await database.update(
-			"users",
-			{ id: `eq.${encodeURIComponent(result.user_id)}` },
-			{ is_email_verified: true },
-		);
+		const markVerified = () =>
+			database.update(
+				"users",
+				{ id: `eq.${encodeURIComponent(result.user_id)}` },
+				{ is_email_verified: true },
+			);
+		try {
+			await markVerified();
+		} catch {
+			try {
+				await markVerified();
+			} catch (verifyError) {
+				// An unverified account cannot log in and nobody holds its password.
+				console.error(
+					`[SSO] Could not verify candidate ${result.user_id}, rolling back:`,
+					getErrorMessage(verifyError),
+				);
+				try {
+					await database.query(
+						`users?id=eq.${encodeURIComponent(result.user_id)}`,
+						{ method: "DELETE" },
+					);
+				} catch (rollbackError) {
+					console.error(
+						`[SSO] Rollback failed, orphan user ${result.user_id} may exist:`,
+						getErrorMessage(rollbackError),
+					);
+				}
+				return { success: false, error: "Failed to create candidate account" };
+			}
+		}
+
+		// Sync and email are independent: a failed sync must not skip the invitation.
+		const warnings: string[] = [];
 
 		if (!env.SYNC_QUEUE) {
 			console.error(
 				`[SSO] SYNC_QUEUE not bound, candidate ${result.user_id} created but not synced`,
 			);
-			return {
-				success: true,
-				user_id: result.user_id,
-				temp_password: tempPassword,
-				sync_warning:
-					"SYNC_QUEUE not bound - sync skipped, manual reconciliation needed",
-			};
+			warnings.push("SYNC_QUEUE not bound - sync skipped, manual reconciliation needed");
+		} else {
+			try {
+				await env.SYNC_QUEUE.send({
+					type: "user.created",
+					payload: {
+						id: result.user_id,
+						email,
+						is_email_verified: true,
+						user_metadata: { first_name, last_name, role: "learner" },
+					},
+					timestamp: new Date().toISOString(),
+				});
+
+				await env.SYNC_QUEUE.send({
+					type: "membership.created",
+					payload: {
+						user_id: result.user_id,
+						organization_id: result.org_id ?? PLATFORM_ORG_ID,
+						roles: ["learner"],
+						status: "active",
+					},
+					timestamp: new Date().toISOString(),
+				});
+
+				console.log(
+					`[SSO] Published sync events for candidate ${result.user_id}`,
+				);
+			} catch (syncError) {
+				console.error(
+					`[SSO] Failed to queue sync events for candidate ${result.user_id}:`,
+					getErrorMessage(syncError),
+				);
+				console.error(
+					`[SSO] MANUAL ACTION REQUIRED: Candidate ${result.user_id} (${email}) created but not synced to Skillpassport`,
+				);
+				warnings.push("User created but sync to Skillpassport failed");
+			}
 		}
 
-		try {
-			await env.SYNC_QUEUE.send({
-				type: "user.created",
-				payload: {
-					id: result.user_id,
-					email,
-					is_email_verified: true,
-					user_metadata: { first_name, last_name, role: "learner" },
-				},
-				timestamp: new Date().toISOString(),
-			});
-
-			await env.SYNC_QUEUE.send({
-				type: "membership.created",
-				payload: {
-					user_id: result.user_id,
-					organization_id: result.org_id,
-					roles: ["learner"],
-					status: "active",
-				},
-				timestamp: new Date().toISOString(),
-			});
-
-			console.log(
-				`[SSO] Published sync events for candidate ${result.user_id}`,
+		if (!env.EMAIL_QUEUE) {
+			console.error(
+				`[SSO] EMAIL_QUEUE not bound, cannot send invitation for ${result.user_id}`,
 			);
+			warnings.push("Email queue not bound - invitation not sent. Use temp_password or forgot password flow.");
+		} else {
+			try {
+				const loginUrl = `${env.SKILLPASSPORT_URL}/login`;
+				const template = buildCandidateInvitationEmail(name, email, tempPassword, loginUrl);
 
-			if (!env.EMAIL_QUEUE) {
-				console.error(
-					`[SSO] EMAIL_QUEUE not bound, cannot send invitation for ${result.user_id}`,
+				await env.EMAIL_QUEUE.send({
+					type: "send-email",
+					to: email,
+					subject: template.subject,
+					html: template.html,
+					text: template.text,
+				});
+
+				console.log(
+					`[SSO] Published email invitation for candidate ${result.user_id}`,
 				);
-				return {
-					success: true,
-					user_id: result.user_id,
-					temp_password: tempPassword,
-					sync_warning:
-						"Email queue not bound - invitation not sent. Use temp_password or forgot password flow.",
-				};
+			} catch (emailError) {
+				console.error(
+					`[SSO] Failed to queue invitation email for candidate ${result.user_id}:`,
+					getErrorMessage(emailError),
+				);
+				warnings.push("User created but the invitation email could not be queued");
 			}
-
-			const loginUrl = `${env.SKILLPASSPORT_URL}/login`;
-			const template = buildCandidateInvitationEmail(name, email, tempPassword, loginUrl);
-
-			await env.EMAIL_QUEUE.send({
-				type: "send-email",
-				to: email,
-				subject: template.subject,
-				html: template.html,
-				text: template.text,
-			});
-
-			console.log(
-				`[SSO] Published email invitation for candidate ${result.user_id}`,
-			);
-		} catch (queueError) {
-			const queueErrorMsg = getErrorMessage(queueError);
-			console.error(
-				`[SSO] Failed to queue sync events for candidate ${result.user_id}:`,
-				queueErrorMsg,
-			);
-			console.error(
-				`[SSO] MANUAL ACTION REQUIRED: Candidate ${result.user_id} (${email}) created but not synced to Skillpassport`,
-			);
-			return {
-				success: true,
-				user_id: result.user_id,
-				temp_password: tempPassword,
-				sync_warning: "User created but sync to Skillpassport failed",
-			};
 		}
 
 		return {
 			success: true,
 			user_id: result.user_id,
 			temp_password: tempPassword,
+			...(warnings.length ? { sync_warning: warnings.join("; ") } : {}),
 		};
 	} catch (error) {
 		const errorMsg = getErrorMessage(error);

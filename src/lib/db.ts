@@ -40,7 +40,10 @@ export function db(env: Env): DbClient {
    * network errors once with a short backoff before giving up.
    */
   async function fetchWithRetry(input: string, init: RequestInit): Promise<Response> {
-    const maxAttempts = 3;
+    // A dropped connection may follow a committed write, so only repeat calls
+    // that are safe to repeat; a retried POST (insert, rpc) could run twice.
+    const method = (init.method ?? 'GET').toUpperCase();
+    const maxAttempts = ['GET', 'HEAD', 'PATCH', 'DELETE'].includes(method) ? 3 : 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         return await fetch(input, init);
