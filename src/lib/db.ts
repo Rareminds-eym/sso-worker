@@ -37,7 +37,8 @@ export function db(env: Env): DbClient {
    * workerd's fetch() surfaces dropped connections as a hard throw
    * (`Network connection lost`, `{ retryable: true }`) with no built-in retry.
    * One flaky packet otherwise fails the whole request; retry transient
-   * network errors once with a short backoff before giving up.
+   * network errors up to 3 attempts with a short backoff, but only for
+   * calls that are safe to repeat (never a POST such as insert or rpc).
    */
   async function fetchWithRetry(input: string, init: RequestInit): Promise<Response> {
     // A dropped connection may follow a committed write, so only repeat calls
@@ -218,7 +219,7 @@ export function db(env: Env): DbClient {
       .join("&");
     const { signal, clear } = withTimeout();
     try {
-      const res = await fetch(`${base}/${table}?${qs}`, {
+      const res = await fetchWithRetry(`${base}/${table}?${qs}`, {
         method: "DELETE",
         signal,
         headers: { ...headers, Prefer: "return=minimal" },

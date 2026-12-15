@@ -109,40 +109,56 @@ export async function performCreateCandidateUser(
 		// requireVerifiedEmail gate) is read from; the is_email_verified: true
 		// sent in the user.created sync event below only updates
 		// skillpassport's shadow copy, not this one.
-		const markVerified = () =>
-			database.update(
+		try {
+			// The database client already retries a dropped connection for updates.
+			await database.update(
 				"users",
 				{ id: `eq.${encodeURIComponent(result.user_id)}` },
 				{ is_email_verified: true },
 			);
-		try {
-			await markVerified();
-		} catch {
+		} catch (verifyError) {
+			// An unverified account cannot log in and nobody holds its password.
+			console.error(
+				`[SSO] Could not verify candidate ${result.user_id}, rolling back:`,
+				getErrorMessage(verifyError),
+			);
 			try {
-				await markVerified();
-			} catch (verifyError) {
-				// An unverified account cannot log in and nobody holds its password.
-				console.error(
-					`[SSO] Could not verify candidate ${result.user_id}, rolling back:`,
-					getErrorMessage(verifyError),
+				await database.query(
+					`users?id=eq.${encodeURIComponent(result.user_id)}`,
+					{ method: "DELETE" },
 				);
-				try {
-					await database.query(
-						`users?id=eq.${encodeURIComponent(result.user_id)}`,
-						{ method: "DELETE" },
-					);
-				} catch (rollbackError) {
-					console.error(
-						`[SSO] Rollback failed, orphan user ${result.user_id} may exist:`,
-						getErrorMessage(rollbackError),
-					);
-				}
-				return { success: false, error: "Failed to create candidate account" };
+			} catch (rollbackError) {
+				console.error(
+					`[SSO] Rollback failed, orphan user ${result.user_id} may exist:`,
+					getErrorMessage(rollbackError),
+				);
 			}
+			return { success: false, error: "Failed to create candidate account" };
 		}
 
 		// Sync and email are independent: a failed sync must not skip the invitation.
 		const warnings: string[] = [];
+
+		// The raw verification above skips the plan step of a normal email
+		// verification, so turn on the free plan the signup already prepared.
+		// This never blocks the account: without it the candidate simply picks
+		// a plan after login.
+		try {
+			const intents = await database.query<{ id: string }>(
+				`subscription_free_entry_intents?user_id=eq.${encodeURIComponent(result.user_id)}&select=id&limit=1`,
+			);
+			if (intents[0]?.id) {
+				await database.rpc("activate_published_free_subscription", {
+					p_intent_id: intents[0].id,
+				});
+			}
+		} catch (planError) {
+			console.error(
+				`[SSO] Free plan not activated for candidate ${result.user_id}:`,
+				getErrorMessage(planError),
+			);
+			warnings.push("Free plan not activated - candidate can choose a plan after login");
+		}
 
 		if (!env.SYNC_QUEUE) {
 			console.error(
