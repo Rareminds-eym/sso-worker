@@ -1,6 +1,6 @@
 import { signupWithFreeEntry } from "../lib/subscriptions/free-entry";
 import { db } from "../lib/db";
-import { buildLearnerInvitationEmail } from "../lib/email-templates";
+import { buildCandidateInvitationEmail } from "../lib/email-templates";
 import { getErrorMessage } from "../lib/error-utils";
 import { hashPassword } from "../lib/hash";
 import {
@@ -168,12 +168,7 @@ export async function performCreateCandidateUser(
 			}
 
 			const loginUrl = `${env.SKILLPASSPORT_URL}/login`;
-			const template = buildLearnerInvitationEmail(
-				name,
-				email,
-				tempPassword,
-				loginUrl,
-			);
+			const template = buildCandidateInvitationEmail(name, email, tempPassword, loginUrl);
 
 			await env.EMAIL_QUEUE.send({
 				type: "send-email",

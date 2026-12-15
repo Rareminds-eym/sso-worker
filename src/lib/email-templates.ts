@@ -135,6 +135,66 @@ SkillPassport Team`,
   };
 }
 
+/**
+ * Invitation for a candidate who applied through Zoho Recruit. It is the only
+ * email they receive: credentials plus a button to the login page.
+ */
+export function buildCandidateInvitationEmail(
+  name: string,
+  email: string,
+  temp_password: string,
+  loginUrl: string
+): { subject: string; html: string; text: string } {
+  return {
+    subject: 'Welcome to SkillPassport - Your Account is Ready!',
+    html: `
+      <!DOCTYPE html>
+      <html>
+        <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <title>Welcome to SkillPassport</title>
+        </head>
+        <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+    <div style="max-width: 600px; margin: 0 auto;">
+      <h2>Welcome to SkillPassport!</h2>
+      <p>Hi ${escapeHtmlAttr(name)},</p>
+      <p>Your SkillPassport account has been created because you applied for a job.</p>
+
+      <div style="background-color: #f5f5f5; padding: 20px; border-radius: 5px; margin: 20px 0;">
+        <p><strong>Email:</strong> ${escapeHtmlAttr(email)}</p>
+        <p><strong>Temporary Password:</strong> <code style="background: #fff; padding: 4px 8px; border-radius: 3px; font-family: monospace; font-size: 14px;">${escapeHtmlAttr(temp_password)}</code></p>
+      </div>
+
+      <div style="text-align: center; margin: 30px 0;">
+        <a href="${escapeHrefAttr(loginUrl)}" style="background-color: #2563eb; color: white; padding: 12px 24px; text-decoration: none; border-radius: 4px; display: inline-block; font-weight: bold;">LOGIN NOW</a>
+      </div>
+
+      <p style="font-size: 14px; color: #666;"><strong>Important:</strong> Please change your temporary password after your first login.</p>
+
+      <p>Best regards,<br>SkillPassport Team</p>
+    </div>
+        </body>
+      </html>
+  `,
+    text: `Welcome to SkillPassport!
+
+Hi ${name},
+
+Your SkillPassport account has been created because you applied for a job.
+
+Email: ${email}
+Temporary Password: ${temp_password}
+
+Login now: ${loginUrl}
+
+Please change your temporary password after your first login.
+
+Best regards,
+SkillPassport Team`,
+  };
+}
+
 export function buildFacultyInvitationEmail(
   name: string,
   email: string,
