@@ -7,8 +7,8 @@ import {
   type CommerceProvider, type CommerceQuote, type CommerceRejectionReason, type CommerceSettlement, type CommerceSubject
 } from './commerce';
 export { CommerceRejection };
-import { publishedRevisionChanges, validateSubscriptionLifecyclePolicy, type LifecycleCapture, type LifecycleQuote, type LifecycleSettlement } from './lifecycle';
-import { prepareLifecycleCommit, readSubscriptionLifecycle } from './lifecycle-persistence';
+import { approvedRevisionChange, publishedRevisionChanges, validateSubscriptionLifecyclePolicy, type LifecycleCapture, type LifecycleQuote, type LifecycleSettlement } from './lifecycle';
+import { prepareLifecycleCommit, readRevisionLineage, readSubscriptionLifecycle } from './lifecycle-persistence';
 import { CatalogPersistenceError } from './repository';
 import type { PriceOption } from './types';
 import { validateCommerceUsagePolicy } from './usage-valuation';
@@ -59,14 +59,22 @@ function paidLifecyclePolicy(configuration: Record<string, unknown>, productId: 
   return policy;
 }
 async function paidTransition(database: Database, stored: Awaited<ReturnType<typeof readSubscriptionLifecycle>>, target: Awaited<ReturnType<typeof published>>, revisionId: string, purpose: 'upgrade' | 'renew') {
-  const source = await published(database, stored.state.revisionId, stored.state.productId, false, true);
+  // Only an upgrade is checked against approvals; a renewal keeps its revision.
+  const [source, lineage, sourceLineage] = await Promise.all([
+    published(database, stored.state.revisionId, stored.state.productId, false, true),
+    purpose === 'upgrade' ? readRevisionLineage(database, target.planId, revisionId) : Promise.resolve(undefined),
+    purpose === 'upgrade' ? readRevisionLineage(database, stored.state.planId, stored.state.revisionId) : Promise.resolve(undefined),
+  ]);
   const policy = paidLifecyclePolicy(target.configuration, stored.state.productId);
   if (source.purchaseMode === 'free' && stored.policy.billing !== 'not_applicable') fail('Free source requires explicit non-billing lifecycle terms');
   const startsPaidPeriod = purpose === 'upgrade' && source.purchaseMode === 'free' && stored.policy.billing === 'not_applicable';
   if (!startsPaidPeriod && !same(policy, stored.policy)) fail('Target lifecycle policy is incompatible with the retained subscription');
   const changes = publishedRevisionChanges(source.configuration, target.configuration);
-  if (purpose === 'upgrade' && !changes.some(c => c.fromRevisionId === stored.state.revisionId && c.toRevisionId === revisionId && c.operation === 'upgrade')) fail('Approved upgrade transition unavailable');
-  return { policy, changes, sourcePurchaseMode: source.purchaseMode === 'free' ? 'free' as const : 'self_service' as const };
+  // No published approval for this move: a deterministic rejection the buyer can act on, not an outage.
+  if (purpose === 'upgrade' && !approvedRevisionChange(changes, stored.state.revisionId, revisionId, 'upgrade', lineage, sourceLineage)) {
+    throw new CommerceRejection('upgrade_unavailable', 'Approved upgrade transition unavailable');
+  }
+  return { policy, changes, lineage, sourceLineage, sourcePurchaseMode: source.purchaseMode === 'free' ? 'free' as const : 'self_service' as const };
 }
 function price(value: unknown): PriceOption {
   const p = record(value, 'commerce.price', ['id', 'currency', 'minorUnit', 'amountMinor', 'intervalUnit', 'intervalCount', 'quantityBasis', 'audiences']);
@@ -252,7 +260,9 @@ async function settleVerifiedCommercePayment(
         captures, approvals: new Map(), publishedRevisions: new Map([
           [stored.state.revisionId, { planId: stored.state.planId, revisionId: stored.state.revisionId, productId }],
           [quote.revisionId, { planId: quote.planId, revisionId: quote.revisionId, productId }]]),
-        targetPolicies: new Map([[quote.revisionId, transition.policy]]), revisionChanges: transition.changes
+        targetPolicies: new Map([[quote.revisionId, transition.policy]]), revisionChanges: transition.changes,
+        revisionLineage: new Map(transition.lineage && transition.sourceLineage
+          ? [[quote.revisionId, transition.lineage], [stored.state.revisionId, transition.sourceLineage]] : [])
       });
     return database.rpc('settle_subscription_commerce_payment', {
       p_identity: identity, p_settlement: settlement, p_order: order, p_payment: payment,

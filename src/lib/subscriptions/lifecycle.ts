@@ -85,6 +85,13 @@ export interface LifecycleContext {
   /** Authoritative policies loaded from the exact retained target publications. */
   targetPolicies?: ReadonlyMap<string, LifecyclePolicy>;
   revisionChanges: readonly { fromRevisionId: string; toRevisionId: string; operation: 'upgrade' | 'downgrade' }[];
+  /**
+   * Publication lineage of the current revision and of each change target: the revision and
+   * every earlier revision of the same plan (previous_revision_id chain). An approved change
+   * between earlier revisions also approves their later republications. Absent means the
+   * revision alone.
+   */
+  revisionLineage?: ReadonlyMap<string, readonly string[]>;
 }
 export interface LifecycleDecision {
   expectedVersion: number; expectedRevisionId: string; next: LifecycleState;
@@ -92,6 +99,30 @@ export interface LifecycleDecision {
   audit: { operation: LifecycleOperation; actorId: string; reason: string; at: number; policyId: string; policyVersion: number };
 }
 const operations: readonly LifecycleOperation[] = ['upgrade', 'renew', 'downgrade', 'cancel', 'expire', 'payment_failed', 'suspend', 'reactivate'];
+/**
+ * Whether an owner-published change approves moving from `from` to `to`. A change between
+ * earlier revisions of the two plans also approves their later republications, because
+ * republishing a plan keeps its approved upgrade and downgrade directions. Moving to an earlier
+ * revision of the current plan is never approved. The database applies the same rule.
+ */
+export function approvedRevisionChange(changes: LifecycleContext['revisionChanges'], from: string, to: string,
+  operation: 'upgrade' | 'downgrade', targetLineage?: readonly string[], sourceLineage?: readonly string[]) {
+  const targets = targetLineage ?? [to], sources = sourceLineage ?? [from];
+  if (targets[0] !== to || sources[0] !== from || sources.includes(to)) return false;
+  return changes.some(change => change.operation === operation && sources.includes(change.fromRevisionId) && targets.includes(change.toRevisionId));
+}
+/** The lineage of `revisionId` from its plan's publication events (revision_id, previous_revision_id). */
+export function revisionLineageFrom(rows: readonly { revision_id: unknown; previous_revision_id: unknown }[], revisionId: string): string[] {
+  const previous = new Map<string, string | null>();
+  for (const row of rows) {
+    const id = uuid(row.revision_id, 'lineage.revisionId');
+    previous.set(id, row.previous_revision_id === null || row.previous_revision_id === undefined ? null : uuid(row.previous_revision_id, 'lineage.previousRevisionId'));
+  }
+  const lineage = [revisionId];
+  // Only revisions published on the same plan extend the lineage (the database walks the same chain).
+  for (let at = previous.get(revisionId) ?? null; at !== null && previous.has(at) && !lineage.includes(at); at = previous.get(at) ?? null) lineage.push(at);
+  return lineage;
+}
 /** Explicit directions on either exact retained endpoint publication, never inferred from price/name. */
 export function publishedRevisionChanges(...configurations:readonly Record<string,unknown>[]) {
   const changes=configurations.flatMap(configuration=>configuration.subscription_revision_changes===undefined?[]
@@ -312,7 +343,7 @@ export function decideSubscriptionLifecycle(stateValue: unknown, requestValue: u
     }
     if (integer(q.periodStartsAt, 'quote.periodStartsAt') > now || integer(q.periodEndsAt, 'quote.periodEndsAt') <= now || q.periodStartsAt >= q.periodEndsAt) invalid('quote.period', 'settled period must be active now');
     if (operation === 'upgrade') {
-      if (!context.revisionChanges.some(change => change.fromRevisionId === state.revisionId && change.toRevisionId === q.revisionId && change.operation === 'upgrade')) invalid('quote.revisionId', 'owner-approved upgrade transition required');
+      if (!approvedRevisionChange(context.revisionChanges, state.revisionId, q.revisionId, 'upgrade', context.revisionLineage?.get(q.revisionId), context.revisionLineage?.get(state.revisionId))) invalid('quote.revisionId', 'owner-approved upgrade transition required');
       if (state.status !== 'active' || q.revisionId === state.revisionId || state.scheduledChange !== null || now >= endAt(state)
         || (startsPaidPeriod ? q.periodStartsAt < state.periodStartsAt : q.periodStartsAt !== state.periodStartsAt || q.periodEndsAt !== state.periodEndsAt)) invalid('quote', 'upgrade must change current limits immediately within the current paid period');
     } else {
@@ -333,7 +364,7 @@ export function decideSubscriptionLifecycle(stateValue: unknown, requestValue: u
     const candidate = context.publishedRevisions.get(id);
     if (!candidate || candidate.revisionId !== id || candidate.productId !== state.productId || id === state.revisionId) invalid('request.targetRevisionId', 'different published revision in the same product required');
     const target = revision(candidate, 'publishedRevision');
-    if (!context.revisionChanges.some(change => change.fromRevisionId === state.revisionId && change.toRevisionId === target.revisionId && change.operation === 'downgrade')) invalid('request.targetRevisionId', 'owner-approved downgrade transition required');
+    if (!approvedRevisionChange(context.revisionChanges, state.revisionId, target.revisionId, 'downgrade', context.revisionLineage?.get(target.revisionId), context.revisionLineage?.get(state.revisionId))) invalid('request.targetRevisionId', 'owner-approved downgrade transition required');
     const timing = choice(request.timing, 'request.timing', ['next_renewal', 'immediate']);
     // Owner decision: scheduled (next-renewal) downgrades are no longer
     // created; there is no lifecycle runner to execute them. Downgrades

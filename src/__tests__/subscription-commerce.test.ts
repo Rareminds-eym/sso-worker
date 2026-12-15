@@ -329,7 +329,7 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
         return { ...row, canonical_plan: { ...value.canonical_plan, configuration: { ...value.canonical_plan.configuration, subscription_revision_changes: [] } } };
       }) as never;
     });
-    await expect(executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), f.request)).rejects.toThrow('Approved upgrade transition unavailable');
+    await expect(executeSubscriptionCommerce(f.database as never, f.provider, actor, id(5), id(7), f.request)).rejects.toMatchObject({ code: 'upgrade_unavailable', message: 'Approved upgrade transition unavailable' });
     expect(f.rpc).not.toHaveBeenCalled(); expect(f.provider.createOrder).not.toHaveBeenCalled();
   });
   it('requires real capture and prepares payment and lifecycle activation for the same atomic RPC', async () => {
