@@ -447,68 +447,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     return performHardDeleteOrganization(this.env, this.ctx, params);
   }
 
-  async createFreemiumSubscription(data: {
-    user_id: string;
-    email: string;
-    full_name?: string;
-  }): Promise<Record<string, unknown>> {
-    if (!data.user_id || !data.email) {
-      throw new Error("user_id and email are required");
-    }
-
-    const database = db(this.env);
-
-    const freemiumPlan = await database.queryOne<{ id: string; base_features?: string[] }>(
-      "plans?plan_code=eq.freemium&is_active=eq.true",
-    );
-    if (!freemiumPlan) {
-      throw new Error("Freemium plan not found");
-    }
-
-    const existing = await database.queryOne(
-      `subscriptions?user_id=eq.${encodeURIComponent(data.user_id)}&status=in.(active,pending)`,
-    );
-    if (existing) {
-      return existing as Record<string, unknown>;
-    }
-
-    const subscription = await database.mutate("subscriptions", {
-      user_id: data.user_id,
-      plan_id: freemiumPlan.id,
-      plan_code: "freemium",
-      plan_type: "Freemium",
-      plan_amount: 0,
-      billing_cycle: "lifetime",
-      features: freemiumPlan.base_features || [],
-      full_name: data.full_name || "",
-      email: data.email,
-      status: "active",
-      auto_renew: false,
-      subscription_start_date: new Date().toISOString(),
-      subscription_end_date: null,
-    });
-
-    publishSyncEvent(this.env.SYNC_QUEUE, this.ctx, 'subscription.created', {
-      id: (subscription as { id: string }).id,
-      user_id: data.user_id,
-      organization_id: null,
-      plan_id: freemiumPlan.id,
-      plan_code: 'freemium',
-      plan_type: 'Freemium',
-      plan_amount: 0,
-      billing_cycle: 'lifetime',
-      features: freemiumPlan.base_features || [],
-      status: 'active',
-      subscription_start_date: new Date().toISOString(),
-      subscription_end_date: null,
-      is_organization_subscription: false,
-      product_id: null,
-      updated_at: new Date().toISOString(),
-    });
-
-    return subscription as Record<string, unknown>;
-  }
-
   /**
    * Admin-create a member user (e.g. a school admin adding a teacher).
    *
