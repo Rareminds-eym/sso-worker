@@ -231,3 +231,39 @@ describe("createInvite: shared invariants", () => {
         expect(await create(["learner"])).toEqual({ kind: "rejected", correlationId, code: "conflict" });
     });
 });
+
+describe("resendInvite: re-sending reissues the invite under the same rules", () => {
+    const INVITE_ID = "00000000-0000-4000-8000-0000000000c1";
+    function resendSetup(invitedRoles: string[]) {
+        const { db, sendEmail } = setup();
+        const { env } = makeEnv();
+        const { ctx, flush } = makeCtx();
+        seedInvite(db, { id: INVITE_ID, role: invitedRoles });
+        const authority = createPreservedWorkflowAuthority(env, ctx, db, makeDependencies({
+            verifyAccessToken: async () => ({ sub: "caller-1", email: "c@example.com", org_id: ORG_ID, roles: ["member"] }) as never,
+        }));
+        const resend = async () => { const outcome = await authority.resendInvite({ correlationId, accessToken: "t", inviteId: INVITE_ID }); await flush(); return outcome; };
+        return { db, sendEmail, resend };
+    }
+    it("a non-owner admin cannot re-send an administrator invite (token is not rotated)", async () => {
+        const { db, resend } = resendSetup(["school_admin"]);
+        dbClaims(db, ["school_admin"]);
+        expect(await resend()).toEqual(denied);
+        expect(db.invites[0].token_hash).toBe("hash:invite-token");
+    });
+    it("an owner may re-send an administrator invite", async () => {
+        const { db, resend } = resendSetup(["school_admin"]);
+        dbClaims(db, ["owner", "school_admin"]);
+        expect((await resend()).kind).toBe("succeeded");
+    });
+    it("an admin may still re-send an educator invite", async () => {
+        const { db, resend } = resendSetup(["school_educator"]);
+        dbClaims(db, ["school_admin"]);
+        expect((await resend()).kind).toBe("succeeded");
+    });
+    it("an admin role without member.invite cannot re-send", async () => {
+        const { db, resend } = resendSetup(["school_educator"]);
+        dbClaims(db, ["school_admin"], "active", []);
+        expect(await resend()).toEqual(denied);
+    });
+});

@@ -302,45 +302,51 @@ async function createInvite(
 }
 
 /**
- * Roles come from the database, never from the token (token roles can originate from client metadata).
- * A get_jwt_claims transport error propagates (fail closed).
+ * The caller's claims for an invite workflow. Roles and permissions come from the database, never
+ * from the token (token roles can originate from client metadata). Every invite workflow needs an
+ * active membership holding `member.invite`. A get_jwt_claims transport error propagates (fail closed).
  */
-async function requireInviterRole(
+async function inviterClaims(
     database: DbClient, caller: AccessTokenPayload, organizationId: string,
-): Promise<void> {
+): Promise<JwtClaims> {
     const claims = await database.rpc<JwtClaims | null>("get_jwt_claims", {
         p_user_id: caller.sub, p_org_id: organizationId,
     });
-    if (claims?.membership_status !== "active" || !claims.roles?.some((role) => INVITER_ROLES.has(role))) {
+    if (claims?.membership_status !== "active" || !claims.permissions?.includes(INVITE_PERMISSION)) {
         throw new WorkflowError("authorization_denied");
     }
+    return claims;
 }
 
 /**
- * Invite authorization. The caller's roles and permissions come from the database, never from the
- * token (token roles can originate from client metadata). A get_jwt_claims transport error
- * propagates (fail closed). Rules, all required:
- * - an active membership holding `member.invite`;
+ * Which roles a caller may put on an invite:
  * - educator roles: one of INVITER_ROLES;
  * - platform staff roles: only into the platform organization, by a super_admin;
  * - other admin-tier roles: an organization owner, or a super_admin in the platform organization,
  *   so a member can never mint an administrator.
  */
+function assertMayInviteRoles(callerRoles: readonly string[], organizationId: string, invitedRoles: readonly string[]): void {
+    const isPlatformSuperAdmin = organizationId === PLATFORM_ORG_ID && callerRoles.includes("super_admin");
+    const denied = (invitedRoles.some((role) => GATED_INVITE_ROLES.has(role)) && !callerRoles.some((role) => INVITER_ROLES.has(role)))
+        || (invitedRoles.some((role) => SYSTEM_INVITE_ROLES.has(role)) && !isPlatformSuperAdmin)
+        || (invitedRoles.some(isAdminTierRole) && !callerRoles.includes("owner") && !isPlatformSuperAdmin);
+    if (denied) throw new WorkflowError("authorization_denied");
+}
+
+/** Administrator-only invite workflows (list, resend): member.invite plus one of INVITER_ROLES. */
+async function requireInviterRole(
+    database: DbClient, caller: AccessTokenPayload, organizationId: string,
+): Promise<JwtClaims> {
+    const claims = await inviterClaims(database, caller, organizationId);
+    if (!claims.roles?.some((role) => INVITER_ROLES.has(role))) throw new WorkflowError("authorization_denied");
+    return claims;
+}
+
 async function authorizeInviter(
     database: DbClient, caller: AccessTokenPayload, organizationId: string, invitedRoles: readonly string[],
 ): Promise<void> {
-    const claims = await database.rpc<JwtClaims | null>("get_jwt_claims", {
-        p_user_id: caller.sub, p_org_id: organizationId,
-    });
-    const roles = claims?.roles ?? [];
-    const isPlatformOrg = organizationId === PLATFORM_ORG_ID;
-    const isPlatformSuperAdmin = isPlatformOrg && roles.includes("super_admin");
-    const denied = claims?.membership_status !== "active"
-        || !claims.permissions?.includes(INVITE_PERMISSION)
-        || (invitedRoles.some((role) => GATED_INVITE_ROLES.has(role)) && !roles.some((role) => INVITER_ROLES.has(role)))
-        || (invitedRoles.some((role) => SYSTEM_INVITE_ROLES.has(role)) && !isPlatformSuperAdmin)
-        || (invitedRoles.some(isAdminTierRole) && !roles.includes("owner") && !isPlatformSuperAdmin);
-    if (denied) throw new WorkflowError("authorization_denied");
+    const claims = await inviterClaims(database, caller, organizationId);
+    assertMayInviteRoles(claims.roles ?? [], organizationId, invitedRoles);
 }
 
 /**
@@ -501,13 +507,15 @@ async function resendInvite(
         if (typeof input.inviteId !== "string" || !INVITE_ID_PATTERN.test(input.inviteId)) {
             throw new WorkflowError("invalid_request");
         }
-        await requireInviterRole(database, caller, caller.org_id);
-        const invite = await database.queryOne<Pick<Invite, "id" | "email" | "org_id" | "accepted">>(
-            `invites?id=eq.${encodeURIComponent(input.inviteId)}&select=id,email,org_id,accepted`,
+        const claims = await requireInviterRole(database, caller, caller.org_id);
+        const invite = await database.queryOne<Pick<Invite, "id" | "email" | "org_id" | "accepted" | "role">>(
+            `invites?id=eq.${encodeURIComponent(input.inviteId)}&select=id,email,org_id,accepted,role`,
         );
         // Another org's invite is indistinguishable from a missing one.
         if (!invite || invite.org_id !== caller.org_id) throw new WorkflowError("not_found");
         if (invite.accepted === true) throw new WorkflowError("already_used");
+        // Re-sending reissues the invite, so the caller must be allowed to create it.
+        assertMayInviteRoles(claims.roles ?? [], caller.org_id, invite.role ?? []);
         if (await checkEmailThrottle(env, "invite", caller.org_id)) {
             return { kind: "rate_limited", correlationId: input.correlationId };
         }
