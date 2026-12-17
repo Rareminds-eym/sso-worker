@@ -143,7 +143,7 @@ async function resolveCaller(env: Env, accessToken: string): Promise<CallerConte
     `memberships?user_id=eq.${encodeURIComponent(claims.sub)}&org_id=eq.${encodeURIComponent(orgId)}&status=eq.active&select=id`,
   );
   if (!membership) throw new Error("caller_not_member");
-  const { roles, permissions } = await resolveMembershipAccess(database, membership.id);
+  const { roles, permissions } = await resolveMembershipAccess(database, membership.id, claims.sub, orgId);
   const org = await database.queryOne<{ metadata: Record<string, unknown> | null }>(
     `organizations?id=eq.${encodeURIComponent(orgId)}&select=metadata`,
   );
@@ -155,27 +155,45 @@ async function resolveCaller(env: Env, accessToken: string): Promise<CallerConte
   };
 }
 
-async function resolveMembershipAccess(
+/**
+ * The permission set a token carries for (user, org). The database function
+ * effective_permissions is the single source: it unions role defaults and grants
+ * and applies organization-audience scoping (catalog.* platform only,
+ * recruitment.* never in institution orgs). An RPC error propagates; a
+ * malformed result is treated as no permissions (fail closed, as lib/roles.ts).
+ */
+async function effectivePermissions(
+  database: ReturnType<typeof db>,
+  userId: string,
+  orgId: string,
+): Promise<string[]> {
+  const keys = await database.rpc<unknown>("effective_permissions", { p_user_id: userId, p_org_id: orgId });
+  return Array.isArray(keys) ? keys.filter((key): key is string => typeof key === "string") : [];
+}
+
+async function resolveMembershipRoles(
   database: ReturnType<typeof db>,
   membershipId: string,
-): Promise<{ roles: string[]; roleIds: string[]; permissions: string[] }> {
+): Promise<{ roles: string[]; roleIds: string[] }> {
   const roleRows = await database.query<{ role_id: { id: string; name: string } }>(
     `membership_roles?membership_id=eq.${encodeURIComponent(membershipId)}&select=role_id(id,name)`,
   );
   const roles = roleRows.map((row) => row.role_id?.name).filter(Boolean) as string[];
   const roleIds = roleRows.map((row) => row.role_id?.id).filter(Boolean) as string[];
-  const permissions = new Set<string>();
-  if (roleIds.length > 0) {
-    const defaults = await database.query<{ permission_key: string }>(
-      `role_permissions?role_id=in.(${roleIds.map(encodeURIComponent).join(",")})&select=permission_key`,
-    );
-    defaults.forEach((row) => permissions.add(row.permission_key));
-  }
-  const grants = await database.query<{ permission_key: string }>(
-    `membership_permission_grants?membership_id=eq.${encodeURIComponent(membershipId)}&select=permission_key`,
-  );
-  grants.forEach((row) => permissions.add(row.permission_key));
-  return { roles, roleIds, permissions: [...permissions] };
+  return { roles, roleIds };
+}
+
+async function resolveMembershipAccess(
+  database: ReturnType<typeof db>,
+  membershipId: string,
+  userId: string,
+  orgId: string,
+): Promise<{ roles: string[]; roleIds: string[]; permissions: string[] }> {
+  const [{ roles, roleIds }, permissions] = await Promise.all([
+    resolveMembershipRoles(database, membershipId),
+    effectivePermissions(database, userId, orgId),
+  ]);
+  return { roles, roleIds, permissions };
 }
 
 async function resolveTarget(
@@ -186,7 +204,7 @@ async function resolveTarget(
     `memberships?id=eq.${encodeURIComponent(membershipId)}&select=id,user_id,org_id`,
   );
   if (!membership) return { orgId: null, userId: null, roles: [] };
-  const { roles } = await resolveMembershipAccess(database, membership.id);
+  const { roles } = await resolveMembershipRoles(database, membership.id);
   return { orgId: membership.org_id, userId: membership.user_id, roles };
 }
 
@@ -200,8 +218,7 @@ async function resolveUserPermissionKeysInOrg(
     `memberships?user_id=eq.${encodeURIComponent(userId)}&org_id=eq.${encodeURIComponent(orgId)}&status=eq.active&select=id`,
   );
   if (!membership) return new Set();
-  const { permissions } = await resolveMembershipAccess(database, membership.id);
-  return new Set(permissions);
+  return new Set(await effectivePermissions(database, userId, orgId));
 }
 
 function requireAccessManage(caller: CallerContext): void {
@@ -251,18 +268,20 @@ export async function performGetMemberPermissions(
   requireAccessManage(caller);
   const database = db(env);
   const target = await resolveTarget(database, membershipId);
-  if (!target.orgId || target.orgId !== caller.orgId) throw new Error("different_organization");
+  if (!target.orgId || !target.userId || target.orgId !== caller.orgId) throw new Error("different_organization");
 
-  const roleRows = await database.query<{ role_id: { id: string; name: string } }>(
-    `membership_roles?membership_id=eq.${encodeURIComponent(membershipId)}&select=role_id(id,name)`,
-  );
-  const roleIds = roleRows.map((row) => row.role_id?.id).filter(Boolean) as string[];
+  const [{ roleIds }, effectiveKeys] = await Promise.all([
+    resolveMembershipRoles(database, membershipId),
+    effectivePermissions(database, target.userId, target.orgId),
+  ]);
+  const effective = new Set(effectiveKeys);
+  // Role defaults the org's audience allows: the subset the token actually carries.
   const defaults = new Set<string>();
   if (roleIds.length > 0) {
     const rows = await database.query<{ permission_key: string }>(
       `role_permissions?role_id=in.(${roleIds.map(encodeURIComponent).join(",")})&select=permission_key`,
     );
-    rows.forEach((row) => defaults.add(row.permission_key));
+    rows.forEach((row) => { if (effective.has(row.permission_key)) defaults.add(row.permission_key); });
   }
   const grantRows = await database.query<{ permission_key: string; granted_by: string | null; created_at: string }>(
     `membership_permission_grants?membership_id=eq.${encodeURIComponent(membershipId)}&select=permission_key,granted_by,created_at&order=created_at.asc`,
@@ -282,7 +301,6 @@ export async function performGetMemberPermissions(
     return { permissionKey: grant.permission_key, grantedBy: grant.granted_by, createdAt: grant.created_at, stale };
   }));
 
-  const effective = new Set<string>([...defaults, ...grantRows.map((g) => g.permission_key)]);
   return {
     membershipId,
     roles: target.roles,
@@ -416,7 +434,7 @@ export async function performListOrgMembersWithPermissions(
     }
   }
   const members = await Promise.all(page.map(async (row) => {
-    const access = await resolveMembershipAccess(database, row.id);
+    const access = await resolveMembershipAccess(database, row.id, row.user_id, orgId);
     const display = displays.get(row.user_id);
     return {
       membershipId: row.id, userId: row.user_id, status: row.status,
