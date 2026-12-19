@@ -155,6 +155,17 @@ export async function performAdminResetPassword(
   if (!users.length) {
     return { error: "Target user not found", status: 404 };
   }
+  // Admin and target must both be active members of the admin's organization.
+  if (!params.admin_org_id) {
+    return { error: "admin_org_id is required", status: 400 };
+  }
+  const members = await database.query<{ user_id: string }>(
+    `memberships?org_id=eq.${encodeURIComponent(params.admin_org_id)}&user_id=in.(${encodeURIComponent(params.admin_user_id)},${encodeURIComponent(params.target_user_id)})&status=eq.active&select=user_id`,
+  );
+  const memberIds = new Set(members.map((m) => m.user_id));
+  if (!memberIds.has(params.admin_user_id) || !memberIds.has(params.target_user_id)) {
+    return { error: "Forbidden: user is not in your organization", status: 403 };
+  }
 
   // Hash and update password
   const newHash = await hashPassword(params.new_password);
