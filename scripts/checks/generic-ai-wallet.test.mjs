@@ -35,12 +35,12 @@ before(async () => {
   db = new PGlite();
   await db.exec(`CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;
     CREATE TABLE public.users(id uuid PRIMARY KEY); CREATE TABLE public.products(id uuid PRIMARY KEY, code text UNIQUE);`);
-  for (const file of ['20270328020001_ai_credit_schema.sql', '20270328020002_ai_credit_functions.sql',
-    '20270328020003_career_balance_product_id.sql', '20270328020004_credit_hardening.sql',
-    '20270328020005_credit_canonical_product.sql', '20270328020006_credit_pending_admission.sql',
-    '20270328020007_credit_cancelled_recovery.sql', '20270328020008_credit_policy_terms_immutable.sql',
-    '20270328020009_generic_ai_wallet.sql', '20270328020010_generic_ai_wallet_functions.sql',
-    '20270328020011_generic_ai_wallet_legacy_transfer.sql', '20270328020012_ai_wallet_balance_snapshot.sql', '20270328020013_ai_wallet_execution_billing.sql', '20270328020014_skillpassport_shared_ai_funding.sql']) {
+  for (const file of ['20270418000001_ai_credit_schema.sql', '20270418000002_ai_credit_functions.sql',
+    '20270418000003_career_balance_product_id.sql', '20270418000004_credit_hardening.sql',
+    '20270418000005_credit_canonical_product.sql', '20270418000006_credit_pending_admission.sql',
+    '20270418000007_credit_cancelled_recovery.sql', '20270418000008_credit_policy_terms_immutable.sql',
+    '20270418000009_generic_ai_wallet.sql', '20270418000010_generic_ai_wallet_functions.sql',
+    '20270418000011_generic_ai_wallet_legacy_transfer.sql', '20270418000012_ai_wallet_balance_snapshot.sql', '20270418000013_ai_wallet_execution_billing.sql', '20270418000014_skillpassport_shared_ai_funding.sql']) {
     await db.exec(read(`supabase/migrations/${file}`));
   }
 });
@@ -324,7 +324,7 @@ test('retiring display sync preserves history and prevents new projection rows w
   const original = (await db.query('SELECT count(*)::int AS n FROM ai_credit_sync_outbox')).rows[0].n;
   assert.ok(original > 0);
   const balanceBefore = (await get()).accounts[0];
-  await db.exec(read('supabase/migrations/20270328020015_retire_ai_balance_cache_sync.sql'));
+  await db.exec(read('supabase/migrations/20270418000015_retire_ai_balance_cache_sync.sql'));
   assert.equal((await db.query("SELECT count(*)::int AS n FROM ai_credit_sync_outbox WHERE status='retired'")).rows[0].n, original);
   assert.deepEqual((await get()).accounts[0], balanceBefore);
   const operation = await reserve('2', 'post-retirement');
@@ -335,7 +335,7 @@ test('retiring display sync preserves history and prevents new projection rows w
 });
 
 test('archive removes display dependencies, preserves history and settles without the old public table', async () => {
-  const migration = read('supabase/migrations/20270328020016_archive_retired_credit_display.sql');
+  const migration = read('supabase/migrations/20270418000016_archive_retired_credit_display.sql');
   const history = (await db.query('SELECT * FROM public.ai_credit_sync_outbox ORDER BY id')).rows;
   const before = (await get()).accounts;
   const aclBefore = (await db.query("SELECT oid::regprocedure::text AS name, proacl::text AS acl FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname IN ('grant_ai_wallet_credits','finalize_ai_wallet_operation','settle_career_invocation') ORDER BY name")).rows;
@@ -360,13 +360,13 @@ test('SkillPassport cache archive preserves snapshots and removes its unused gua
   const app = new PGlite();
   try {
     await app.exec('CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role; CREATE TABLE public.users(id uuid PRIMARY KEY);');
-    for(const file of ['20270411000006_credit_accounts_cache.sql','20270411000007_credit_cache_monotonic.sql']) {
+    for(const file of ['20270418000006_credit_accounts_cache.sql','20270418000007_credit_cache_monotonic.sql']) {
       await app.exec(readFileSync(new URL(`../../../skillpassport/supabase/migrations/${file}`,import.meta.url),'utf8'));
     }
     await app.query('INSERT INTO users(id) VALUES($1)',[user]);
     await app.query("INSERT INTO user_ai_credit_accounts_cache(id,user_id,product_id,granted_credits,spent_credits) VALUES($1,$2,$3,30,7)",[id(900),user,product]);
     const snapshot=(await app.query('SELECT * FROM user_ai_credit_accounts_cache')).rows;
-    await app.exec(readFileSync(new URL('../../../skillpassport/supabase/migrations/20270411000009_archive_retired_credit_cache.sql',import.meta.url),'utf8'));
+    await app.exec(readFileSync(new URL('../../../skillpassport/supabase/migrations/20270418000009_archive_retired_credit_cache.sql',import.meta.url),'utf8'));
     assert.deepEqual((await app.query('SELECT * FROM ai_credit_archive.user_ai_credit_accounts_cache')).rows,snapshot);
     assert.equal((await app.query("SELECT to_regclass('public.user_ai_credit_accounts_cache') IS NULL AS absent")).rows[0].absent,true);
     assert.equal((await app.query("SELECT to_regprocedure('public.guard_credit_cache_revision()') IS NULL AS absent")).rows[0].absent,true);
@@ -382,7 +382,7 @@ test('voice embedding funding reuses the voice wallet policy and verified zero c
   await db.query("UPDATE products SET code='skillpassport' WHERE id=$1",[product]);
   await policy('shared','facilitator.voice_chat');
   const before=(await get()).accounts;
-  const migration=read('supabase/migrations/20270328020017_voice_embedding_funding.sql');
+  const migration=read('supabase/migrations/20270418000017_voice_embedding_funding.sql');
   await db.exec(migration);await db.exec(migration);
   assert.deepEqual((await get()).accounts,before);
   assert.equal((await db.query("SELECT count(*)::int AS n FROM ai_credit_funding_policies WHERE feature_key='facilitator.voice_embedding' AND active")).rows[0].n,1);

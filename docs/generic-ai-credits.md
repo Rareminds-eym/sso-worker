@@ -4,6 +4,8 @@
 
 Implemented locally: SSO schema, accounting functions and trusted service-binding API. Default product starter configuration is one shared 30-credit allowance, issued once when initialized. The engine accepts registered feature keys rather than named AI features. Dedicated and combined funding are supported but not activated by any seed.
 
+Migration filenames were subsequently reordered; see the [timestamp mapping](ai-migration-timestamp-update.md). Historical applied versions below remain unchanged.
+
 Local-only activation: migrations 20270328020009–20270328020012 were applied to the local SSO Docker database, and the current educator's configured starter was initialized once. Repeating initialization retained 30 available, zero spent and zero reserved. SkillPassport now reads the authenticated user's shared balance through SSO and displays it in the Facilitator panel.
 
 Local shared billing is now connected through the AI Worker for new Career requests and registered Facilitator actions, independent of authenticated role. SSO migrations `20270328020013` and `20270328020014` are applied locally. Remote migrations, production deployment and live provider-backed deduction validation are not completed. See [implementation and release limits](../../ai-worker/docs/facilitator-shared-credit-implementation.md).
@@ -50,10 +52,10 @@ There are no new browser/HTTP wallet mutation routes. Calling services authentic
 
 | File | Purpose |
 | --- | --- |
-| [Wallet schema](../supabase/migrations/20270328020009_generic_ai_wallet.sql) | Reserved balances, product settings, funding policies, operations, allocations and invocation evidence |
-| [Wallet functions](../supabase/migrations/20270328020010_generic_ai_wallet_functions.sql) | Grant, snapshot, reservation, lifecycle, recovery and settlement |
-| [Legacy transfer](../supabase/migrations/20270328020011_generic_ai_wallet_legacy_transfer.sql) | Audited transfer and duplicate-allowance protection |
-| [Balance snapshot](../supabase/migrations/20270328020012_ai_wallet_balance_snapshot.sql) | Service-only display reads without starter grants or legacy mutation |
+| [Wallet schema](../supabase/migrations/20270418000009_generic_ai_wallet.sql) | Reserved balances, product settings, funding policies, operations, allocations and invocation evidence |
+| [Wallet functions](../supabase/migrations/20270418000010_generic_ai_wallet_functions.sql) | Grant, snapshot, reservation, lifecycle, recovery and settlement |
+| [Legacy transfer](../supabase/migrations/20270418000011_generic_ai_wallet_legacy_transfer.sql) | Audited transfer and duplicate-allowance protection |
+| [Balance snapshot](../supabase/migrations/20270418000012_ai_wallet_balance_snapshot.sql) | Service-only display reads without starter grants or legacy mutation |
 | [Local seed](../scripts/seed-local-ai-credits.mjs) | Local Docker migration and one-time starter initialization |
 | [RPC validation](../src/lib/ai-credits.ts) | Generic inputs, decimal validation and typed responses |
 | [Worker entrypoint](../src/index.ts) | Five service-binding methods |
