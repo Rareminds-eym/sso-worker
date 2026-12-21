@@ -17,7 +17,7 @@ export interface QueueBulkUploadData {
 	admin_id: string;
 }
 
-export type BulkParseMessageType = "parse-csv" | "parse-faculty-csv";
+export type BulkParseMessageType = "parse-csv" | "parse-faculty-csv" | "parse-teacher-csv";
 
 /**
  * Validate the client sent a CSV and the required org, then create the batch in
@@ -98,4 +98,12 @@ export function performQueueBulkFacultyUpload(
 	data: QueueBulkUploadData,
 ): Promise<{ success: boolean; batch_id?: string; error?: string }> {
 	return performQueueBulkUpload(env, data, "parse-faculty-csv");
+}
+
+/** School teachers (School Admin bulk CSV import). organization_id is the school, resolved by SkillPassport. */
+export function performQueueBulkTeacherUpload(
+	env: Env,
+	data: QueueBulkUploadData,
+): Promise<{ success: boolean; batch_id?: string; error?: string }> {
+	return performQueueBulkUpload(env, data, "parse-teacher-csv");
 }

@@ -18,7 +18,7 @@ import { generateRefreshToken, hashToken } from "./lib/hash";
 import { exportPemAsJwk, getPublicJWK, signAccessToken, verifyAccessToken } from "./lib/jwt";
 import { requireLteEntitlement } from "./lib/lte-entitlement";
 import { endpointRateLimit } from "./lib/rate-limit";
-import { resolveEffectiveRoles } from "./lib/roles";
+import { resolveEffectivePermissions, resolveEffectiveRoles } from "./lib/roles";
 import { mintAccessToken, rotateRefreshToken } from "./lib/session-rotation";
 import { getLteSubscriptionSnapshot } from "./lib/subscription-snapshot";
 import {
@@ -39,25 +39,34 @@ import {
   subscriptionActionContext,
   SubscriptionExecutionDenied
 } from "./lib/subscriptions";
-import { AuthoringForbidden, registerSubscriptionCommerceEntryContract } from './lib/subscriptions/authoring';
-import { adoptHybridCatalogOffer, installSubscriptionCatalog, makeSubscriptionCatalogAvailable, retireLegacySubscriptionCatalog } from './lib/subscriptions/catalog-administration';
+import { hasServiceFeatureEntitlement, getServiceNumericLimit, getServiceSubscriptionOrg, getServiceSubscriptionCapacity, getServiceUserSubscription } from './lib/subscriptions/service-entitlement';
+import { AuthoringForbidden, authorizeSubscriptionAdministrator, registerSubscriptionCommerceEntryContract } from './lib/subscriptions/authoring';
+import { installSubscriptionCatalog, makeSubscriptionCatalogAvailable, retireLegacySubscriptionCatalog } from './lib/subscriptions/catalog-administration';
 import { parseCommerceRequest } from './lib/subscriptions/commerce';
-import { CommerceRejection } from './lib/subscriptions/commerce-persistence';
-import { listPublishedCatalogForAdministration } from './lib/subscriptions/consumers';
+import { CommerceRejection, recoverCapturedCommercePayment, refundCapturedCommercePayment } from './lib/subscriptions/commerce-persistence';
+import { listPublishedCatalogForAdministration, readPendingCommerceCheckout } from './lib/subscriptions/consumers';
 import { publishCommittedSubscription, readPlanSyncInventory } from "./lib/subscriptions/projection-sync";
 import { CatalogValidationError } from './lib/subscriptions/validation';
 import { publishSyncEvent } from "./lib/sync-queue";
 import { handleQueueBatch } from "./queue/queue-router";
-import { performQueueBulkFacultyUpload, performQueueBulkLearnerUpload } from "./routes/bulk-upload";
+import { performQueueBulkFacultyUpload, performQueueBulkLearnerUpload, performQueueBulkTeacherUpload } from "./routes/bulk-upload";
+import { performCreateLearnerUser } from "./routes/learner-admission";
 import {
   performCreateHybridOrganization,
   performCreateHybridSubscription,
   performListOrganizationsWithSubscriptions,
   performUpdateHybridSubscription,
 } from "./routes/hybrid-subscription";
-import { performCreateLearnerUser } from "./routes/learner-admission";
+import { performCreateCandidateUser } from "./routes/candidate-admission";
 import { checkLearnerSeatAvailability, type SeatAvailability } from "./lib/seat-limit";
-import { performAssignMembershipRole, performCreateMember, performCreateMembership, performUpdateMembershipStatus } from "./routes/membership";
+import { performAssignMembershipRole, performCreateMember, performCreateMembership, performRemoveMembershipRole, performUpdateMembershipStatus } from "./routes/membership";
+import {
+  performGetMemberPermissions,
+  performGrantMemberPermission,
+  performListOrgMembersWithPermissions,
+  performListPermissionCatalog,
+  performRevokeMemberPermission,
+} from "./routes/permissions";
 import { performCreateOrganization, performUpdateOrganization, performUpdateOrganizationDetails } from "./routes/organization";
 import {
   performHardDeleteOrganization,
@@ -105,6 +114,20 @@ import type {
   SsoServiceBinding
 } from "./rpc/contracts";
 
+/** Error type, message and top stack frames, plus the command shape (no ids, token or amounts). */
+function commerceFailureDetails(error: unknown, request: unknown) {
+  const command = request && typeof request === 'object' ? request as Record<string, unknown> : {};
+  const failure = error instanceof Error ? error : new Error(String(error));
+  return {
+    name: failure.name, constructor: failure.constructor?.name, message: failure.message.slice(0, 300),
+    stack: (failure.stack ?? '').split('\n').slice(1, 6).map(line => line.trim()),
+    kind: typeof command.kind === 'string' ? command.kind : null,
+    purpose: typeof command.purpose === 'string' ? command.purpose : null,
+    expectedVersion: typeof command.expectedVersion === 'number' ? command.expectedVersion : null,
+    subjectKind: command.subject && typeof command.subject === 'object' ? (command.subject as Record<string, unknown>).kind ?? null : null,
+  };
+}
+
 // ─── WorkerEntrypoint ─────────────────────────────────────────
 export class SsoWorker extends WorkerEntrypoint<Env> {
   // WorkerEntrypoint supplies these at runtime; keep the private binding
@@ -137,6 +160,16 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     } catch (err: unknown) {
       const errMessage = err instanceof Error ? err.message : String(err);
       console.error(`[SSO] Failed to expire subscriptions: ${errMessage}`);
+    }
+
+    try {
+      const swept = await database.rpc<Record<string, number>>('sweep_stuck_commerce_reservations',
+        { p_before: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString() });
+      const total = Object.values(swept ?? {}).reduce((sum, value) => sum + (typeof value === 'number' ? value : 0), 0);
+      if (total > 0) console.log(`[SSO] Swept ${total} stuck commerce reservation(s)`);
+    } catch (err: unknown) {
+      const errMessage = err instanceof Error ? err.message : String(err);
+      console.error(`[SSO] Commerce reservation sweep unavailable: ${errMessage}`);
     }
 
     try {
@@ -388,80 +421,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
   }
 
   /**
-   * Admin-provisioned Hybrid subscription activation.
-   *
-   * Hybrid is a "contact sales" catalog plan — self-serve checkout always
-   * rejects it. This method is the deliberate bypass for an internal admin
-   * who has already negotiated terms out-of-band. Callable only via the
-   * SSO_SERVICE binding; the caller (sp-dash's admin API route) must verify
-   * the requester holds an admin role before invoking this.
-   */
-  async createHybridSubscription(data: {
-    organization_id: string;
-    plan_amount: number;
-    seat_count: number;
-    billing_cycle?: string;
-    features?: unknown[];
-    notes?: string;
-    admin_user_id: string;
-  }): Promise<Record<string, unknown>> {
-    return performCreateHybridSubscription(this.env, this.ctx, data);
-  }
-
-  /**
-   * Admin-provisioned update of an existing active/pending Hybrid subscription's
-   * commercial terms (price, seats, billing cycle, features, notes). Used when
-   * the admin edits negotiated terms for an org already on the Hybrid plan.
-   */
-  async updateHybridSubscription(data: {
-    organization_id: string;
-    plan_amount: number;
-    seat_count: number;
-    billing_cycle?: string;
-    features?: unknown[];
-    notes?: string;
-    admin_user_id: string;
-  }): Promise<Record<string, unknown>> {
-    return performUpdateHybridSubscription(this.env, this.ctx, data);
-  }
-
-  /**
-   * Admin-provisioned creation of a brand-new organization + owner user +
-   * Hybrid subscription, in one flow. See performCreateHybridOrganization
-   * for the full rollback/partial-failure story.
-   */
-  async createHybridOrganization(data: {
-    org_name: string;
-    org_type: "school" | "college" | "university";
-    owner_email: string;
-    owner_password: string;
-    owner_name?: string;
-    owner_phone?: string;
-    plan_amount: number;
-    seat_count: number;
-    billing_cycle?: string;
-    features?: unknown[];
-    notes?: string;
-    admin_user_id: string;
-  }): Promise<Record<string, unknown>> {
-    return performCreateHybridOrganization(this.env, this.ctx, data);
-  }
-
-  /**
-   * List organizations with their most recent subscription (any plan), for
-   * the sp-dash admin "Activate Hybrid Plan" org table.
-   */
-  async listOrganizationsWithSubscriptions(params: {
-    search?: string;
-    plan_code?: string;
-    status?: string;
-    page?: number;
-    limit?: number;
-  }): Promise<Record<string, unknown>> {
-    return performListOrganizationsWithSubscriptions(this.env, params);
-  }
-
-  /**
    * Preview what a delete would affect (member/subscription counts) before
    * the admin picks soft or hard delete.
    */
@@ -494,68 +453,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     force?: boolean;
   }) {
     return performHardDeleteOrganization(this.env, this.ctx, params);
-  }
-
-  async createFreemiumSubscription(data: {
-    user_id: string;
-    email: string;
-    full_name?: string;
-  }): Promise<Record<string, unknown>> {
-    if (!data.user_id || !data.email) {
-      throw new Error("user_id and email are required");
-    }
-
-    const database = db(this.env);
-
-    const freemiumPlan = await database.queryOne<{ id: string; base_features?: string[] }>(
-      "plans?plan_code=eq.freemium&is_active=eq.true",
-    );
-    if (!freemiumPlan) {
-      throw new Error("Freemium plan not found");
-    }
-
-    const existing = await database.queryOne(
-      `subscriptions?user_id=eq.${encodeURIComponent(data.user_id)}&status=in.(active,pending)`,
-    );
-    if (existing) {
-      return existing as Record<string, unknown>;
-    }
-
-    const subscription = await database.mutate("subscriptions", {
-      user_id: data.user_id,
-      plan_id: freemiumPlan.id,
-      plan_code: "freemium",
-      plan_type: "Freemium",
-      plan_amount: 0,
-      billing_cycle: "lifetime",
-      features: freemiumPlan.base_features || [],
-      full_name: data.full_name || "",
-      email: data.email,
-      status: "active",
-      auto_renew: false,
-      subscription_start_date: new Date().toISOString(),
-      subscription_end_date: null,
-    });
-
-    publishSyncEvent(this.env.SYNC_QUEUE, this.ctx, 'subscription.created', {
-      id: (subscription as { id: string }).id,
-      user_id: data.user_id,
-      organization_id: null,
-      plan_id: freemiumPlan.id,
-      plan_code: 'freemium',
-      plan_type: 'Freemium',
-      plan_amount: 0,
-      billing_cycle: 'lifetime',
-      features: freemiumPlan.base_features || [],
-      status: 'active',
-      subscription_start_date: new Date().toISOString(),
-      subscription_end_date: null,
-      is_organization_subscription: false,
-      product_id: null,
-      updated_at: new Date().toISOString(),
-    });
-
-    return subscription as Record<string, unknown>;
   }
 
   /**
@@ -978,9 +875,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     }
     return result;
   }
-  async adoptHybridCatalogOffer(accessToken: string, productId: string, request: unknown, featureDefinitions: unknown) {
-    return adoptHybridCatalogOffer(this.env, accessToken, productId, request, featureDefinitions);
-  }
   async retireLegacySubscriptionCatalog(accessToken: string, productId: string, request: unknown) {
     const result = await retireLegacySubscriptionCatalog(this.env, accessToken, productId, request);
     if (result.kind === 'retired') for (const id of result.receipt.retiredPlanIds) {
@@ -1009,6 +903,31 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
    *
    * @returns `{ roles }` — each role's `id`, `name`, and `description`.
    */
+  /** Delegable catalog entries the caller may grant (permission-based access, Phase C). Caller-verified. */
+  async listPermissionCatalog(accessToken: string, targetMembershipId?: string) {
+    return performListPermissionCatalog(this.env, accessToken, targetMembershipId);
+  }
+
+  /** A member's role defaults, grants (with stale flags), and effective set. Caller-verified. */
+  async getMemberPermissions(accessToken: string, membershipId: string) {
+    return performGetMemberPermissions(this.env, accessToken, membershipId);
+  }
+
+  /** Grant one delegable permission to a member. Caller-verified; see routes/permissions.ts rules. */
+  async grantMemberPermission(accessToken: string, membershipId: string, permissionKey: string) {
+    return performGrantMemberPermission(this.env, accessToken, membershipId, permissionKey);
+  }
+
+  /** Revoke a grant. Granter-only, or org owner. Caller-verified. */
+  async revokeMemberPermission(accessToken: string, membershipId: string, permissionKey: string) {
+    return performRevokeMemberPermission(this.env, accessToken, membershipId, permissionKey);
+  }
+
+  /** Org members with roles + effective permissions. Caller-verified. */
+  async listOrgMembersWithPermissions(accessToken: string, orgId: string, cursor?: string) {
+    return performListOrgMembersWithPermissions(this.env, accessToken, orgId, cursor);
+  }
+
   async listRoles(): Promise<{
     roles: { id: string; name: string; description: string | null }[];
   }> {
@@ -1019,17 +938,64 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     return { roles: (roles || []) as { id: string; name: string; description: string | null }[] };
   }
 
+  async createHybridSubscription(data: {
+    organization_id: string;
+    plan_amount: number;
+    seat_count: number;
+    billing_cycle?: string;
+    features?: unknown[];
+    notes?: string;
+    admin_user_id: string;
+  }): Promise<Record<string, unknown>> {
+    return performCreateHybridSubscription(this.env, this.ctx, data);
+  }
+
+  async updateHybridSubscription(data: {
+    organization_id: string;
+    plan_amount: number;
+    seat_count: number;
+    billing_cycle?: string;
+    features?: unknown[];
+    notes?: string;
+    admin_user_id: string;
+  }): Promise<Record<string, unknown>> {
+    return performUpdateHybridSubscription(this.env, this.ctx, data);
+  }
+
+  async createHybridOrganization(data: {
+    org_name: string;
+    org_type: "school" | "college" | "university";
+    owner_email: string;
+    owner_password: string;
+    owner_name?: string;
+    owner_phone?: string;
+    plan_amount: number;
+    seat_count: number;
+    billing_cycle?: string;
+    features?: unknown[];
+    notes?: string;
+    admin_user_id: string;
+  }): Promise<Record<string, unknown>> {
+    return performCreateHybridOrganization(this.env, this.ctx, data);
+  }
+
+  async listOrganizationsWithSubscriptions(params: {
+    search?: string;
+    plan_code?: string;
+    status?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    return performListOrganizationsWithSubscriptions(this.env, params);
+  }
+
   /**
    * List the canonical admin-dashboard feature key catalog (single source
-   * of truth for what a Hybrid-plan admin can grant a org — see
-   * `sanitizeHybridFeatures` in `routes/hybrid-subscription.ts`).
+   * of truth for the admin feature keys skillpassport previously mirrored
+   * into its read-only `feature_keys_cache` shadow).
    *
-   * Mirrors {@link syncPlans}/{@link listRoles}: read-only pull of
-   * `public.feature_keys`, used by skillpassport to keep its own read-only
-   * `feature_keys_cache` shadow in sync (mirrors the existing
-   * `plans_cache`/`syncPlanCache` pattern in `functions/lib/sync-shadow.ts`).
    * Returns the full catalog across all products/roles; the caller
-   * filters by product/role as needed, same as `syncPlans` does today.
+   * filters by product/role as needed, same as `syncPlans` does.
    *
    * @returns `{ featureKeys }` — each row's key, role, nav metadata, and order.
    */
@@ -1067,12 +1033,47 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
         .catch(() => console.error('[SUBSCRIPTION_SYNC] Committed lifecycle projection unavailable')));
       return receipt;
     }
-    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+    catch (error) {
+      if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const };
+      if (error instanceof CommerceRejection) return { kind: 'rejected' as const, reason: error.code };
+      throw error;
+    }
   }
 
   async listSubscriptionExecutions(accessToken: string, productId: string, cursor: string | null) {
     try { return await listSubscriptionExecutions(this.env, accessToken, productId, cursor); }
     catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  /** Server-side pending-checkout recovery for the signed actor (replaces browser-storage journals). */
+  async getPendingCommerceCheckout(accessToken: string, productId: string) {
+    try { return await readPendingCommerceCheckout(this.env, accessToken, productId); }
+    catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
+  }
+
+  /** Backend-only entitlement check for cron/batch callers without a user token. Binding-only (named entrypoint), fail-closed. */
+  async getServiceFeatureEntitlement(userId: string, productId: string, featureKey: string, acceptedValues?: readonly string[] | null) {
+    return hasServiceFeatureEntitlement(this.env, userId, productId, featureKey, acceptedValues);
+  }
+
+  /** Backend-only numeric-limit resolution for quota gates without a user token. Null = no granting subscription (fail-closed at callers). */
+  async getServiceNumericLimit(userId: string, productId: string, featureKey: string) {
+    return getServiceNumericLimit(this.env, userId, productId, featureKey);
+  }
+
+  /** Backend-only subscription→organization + seat capacity resolution for seat/license flows. */
+  async getServiceSubscriptionOrg(subscriptionId: string) {
+    return getServiceSubscriptionOrg(this.env, subscriptionId);
+  }
+
+  /** Backend-only full contracted-capacity snapshot for one subscription (SP seat enforcement source). */
+  async getServiceSubscriptionCapacity(subscriptionId: string) {
+    return getServiceSubscriptionCapacity(this.env, subscriptionId);
+  }
+
+  /** Backend-only newest active/pending subscription display row for a user. */
+  async getServiceUserSubscription(userId: string, productId: string) {
+    return getServiceUserSubscription(this.env, userId, productId);
   }
 
   /** Private dashboard transport: the same published terms customers see, across audiences, for a live super_admin. */
@@ -1085,8 +1086,9 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     }
   }
 
-  async listPublishedSubscriptionPlans(accessToken: string, productId: string, features: unknown, cursor: string | null, promoPlanId?: string, priceAdjustmentMinor?: number) {
-    try { return await listPublishedSubscriptionPlans(this.env, accessToken, productId, features, cursor, promoPlanId, priceAdjustmentMinor); }
+  async listPublishedSubscriptionPlans(accessToken: string, productId: string, features: unknown, cursor: string | null,
+    promoPlanId?: string, priceAdjustmentMinor?: number, extendedPresentation?: boolean) {
+    try { return await listPublishedSubscriptionPlans(this.env, accessToken, productId, features, cursor, promoPlanId, priceAdjustmentMinor, extendedPresentation === true); }
     catch (error) { if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const }; throw error; }
   }
 
@@ -1125,6 +1127,44 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
       if (error instanceof SubscriptionExecutionDenied) return { kind: 'forbidden' as const };
       // Deterministic rejections cross the RPC boundary as data; error classes do not survive it.
       if (error instanceof CommerceRejection) return { kind: 'rejected' as const, reason: error.code };
+      // Unexpected failures surface to the caller as a 503 and in Workers logs only as a generic
+      // "hung" exception, so record what failed. No token, actor or request body is logged.
+      console.error('[SUBSCRIPTION_COMMERCE] unexpected failure', JSON.stringify(commerceFailureDetails(error, request)));
+      throw error;
+    }
+  }
+
+  /** Operator capture recovery (super_admin only, re-verified here): settle a
+   * captured payment whose purchase never completed. */
+  async recoverCapturedCommercePayment(accessToken: string, productId: string, input: unknown) {
+    try {
+      const operator = await authorizeSubscriptionAdministrator(this.env, accessToken);
+      const result = await recoverCapturedCommercePayment(db(this.env), this.env.PAYMENT_WORKER, operator, productId, input);
+      if (result.kind === 'settled') {
+        this.ctx.waitUntil(publishCommittedSubscription(db(this.env), this.env.SYNC_QUEUE, this.ctx, result.subscriptionId,
+          result.purpose === 'purchase' ? 'subscription.created' : 'subscription.updated')
+          .catch(() => console.error('[SUBSCRIPTION_SYNC] Committed commerce projection unavailable')));
+      }
+      return result;
+    }
+    catch (error) {
+      if (error instanceof AuthoringForbidden) return { kind: 'forbidden' as const };
+      if (error instanceof CommerceRejection) return { kind: 'rejected' as const, reason: error.code };
+      if (error instanceof CatalogValidationError) return { kind: 'invalid' as const };
+      throw error;
+    }
+  }
+
+  /** Operator refund-without-settlement for stranded captures (super_admin only). */
+  async refundCapturedCommercePayment(accessToken: string, productId: string, input: unknown) {
+    try {
+      const operator = await authorizeSubscriptionAdministrator(this.env, accessToken);
+      return await refundCapturedCommercePayment(db(this.env), this.env.PAYMENT_WORKER, operator, productId, input);
+    }
+    catch (error) {
+      if (error instanceof AuthoringForbidden) return { kind: 'forbidden' as const };
+      if (error instanceof CommerceRejection) return { kind: 'rejected' as const, reason: error.code };
+      if (error instanceof CatalogValidationError) return { kind: 'invalid' as const };
       throw error;
     }
   }
@@ -1296,6 +1336,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     // determine conversion. New callers send the captured minor amount directly.
     if (!addonId && data.feature_key) {
       const addon = await this.getAddonByFeatureKey(data.feature_key);
+      if (!addon) throw new Error('Captured purchase catalog entry is unavailable');
       const option = addon.billing_options?.find(
         (entry: { billing_period: string }) =>
           entry.billing_period === data.billing_period,
@@ -1562,6 +1603,13 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     return performAssignMembershipRole(this.env, data);
   }
 
+  async removeMembershipRole(data: {
+    membership_id: string;
+    role_id: string;
+  }): Promise<{ success: boolean }> {
+    return performRemoveMembershipRole(this.env, data);
+  }
+
   // ── Organization RPC Methods ──────────────────────────────────
 
   async createOrganization(data: {
@@ -1601,6 +1649,13 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     return performCreateLearnerUser(this.env, data);
   }
 
+  async createCandidateUser(data: {
+    email: string;
+    name: string;
+  }): Promise<{ success: boolean; user_id?: string; temp_password?: string; error?: string; errorCode?: string; sync_warning?: string }> {
+    return performCreateCandidateUser(this.env, data);
+  }
+
   async queueBulkLearnerUpload(data: {
     csv_data: string;
     organization_id: string;
@@ -1622,6 +1677,14 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     admin_id: string;
   }): Promise<{ success: boolean; batch_id?: string; error?: string }> {
     return performQueueBulkFacultyUpload(this.env, data);
+  }
+
+  async queueBulkTeacherUpload(data: {
+    csv_data: string;
+    organization_id: string;
+    admin_id: string;
+  }): Promise<{ success: boolean; batch_id?: string; error?: string }> {
+    return performQueueBulkTeacherUpload(this.env, data);
   }
 
   async getBulkUploadStatus(batchId: string): Promise<BatchMetadata | null> {
@@ -1839,7 +1902,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
    */
   async adminResetPassword(params: {
     admin_user_id: string;
-    admin_roles: string[];
     admin_org_id?: string;
     target_user_id: string;
     new_password: string;
@@ -1852,7 +1914,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
       this.ctx,
       {
         admin_user_id: params.admin_user_id,
-        admin_roles: params.admin_roles,
         admin_org_id: params.admin_org_id,
         target_user_id: params.target_user_id,
         new_password: params.new_password,
@@ -1974,11 +2035,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
       p_org_id: session.org_id,
     });
 
-    const effectiveRoles = resolveEffectiveRoles({
-      claims,
-      userMetadata: user.user_metadata,
-      fallbackRole: "learner",
-    });
+    const effectiveRoles = resolveEffectiveRoles({ claims });
 
     return { valid: true, roles: effectiveRoles };
   }
@@ -2060,6 +2117,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
           org_id: (session.org_id && session.org_id.length > 0) ? session.org_id : PLATFORM_ORG_ID,
           roles: claims.roles,
           products: lteProducts,
+          permissions: claims.permissions ?? [],
           membership_status: claims.membership_status,
           is_email_verified: entitlement.user.is_email_verified,
           user_metadata: entitlement.user.user_metadata ?? {},
@@ -2251,6 +2309,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
         org_id: record.orgId,
         roles: claims.roles,
         products: lteProducts,
+        permissions: claims.permissions ?? [],
         membership_status: claims.membership_status,
         is_email_verified: entitlement.user.is_email_verified,
         user_metadata: entitlement.user.user_metadata ?? {},
@@ -2282,6 +2341,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
         org_id: record.orgId,
         roles: claims.roles,
         products: lteProducts,
+        permissions: claims.permissions ?? [],
         membership_status: claims.membership_status,
         is_email_verified: entitlement.user.is_email_verified,
         user_metadata: entitlement.user.user_metadata ?? {},
@@ -2422,6 +2482,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
         org_id: params.org_id,
         roles: claims.roles,
         products: claims.products,
+        permissions: claims.permissions ?? [],
         membership_status: claims.membership_status,
         is_email_verified: payload.is_email_verified,
         user_metadata: payload.user_metadata ?? {},
@@ -2456,6 +2517,8 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     const { performGetAddonByFeatureKey } = await import("./routes/addon-catalog");
     const result = await performGetAddonByFeatureKey(this.env, featureKey);
 
+    // Catalog absence is an expected lookup result, not an RPC transport error.
+    if (result.status === 404) return null;
     if (result.error) {
       const err = new Error(result.error);
       (err as any).status = result.status || (result.error.toLowerCase().includes("not found") ? 404 : 500);

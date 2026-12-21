@@ -65,6 +65,11 @@ beforeEach(() => {
       { snapshot: bundle().draft, included_credits: bundle().includedCredits, staged_by: actor, staged_at: timestamp },
     ]);
     if (url.pathname.endsWith('/publish_subscription_plan_revision')) return Response.json(published);
+    if (url.pathname.endsWith('/roles')) return Response.json(
+      ['owner', 'admin', 'member', 'super_admin', 'rm_admin', 'rm_manager', 'company_admin', 'educator',
+        'school_educator', 'college_educator', 'school_admin', 'college_admin', 'university_admin', 'recruiter', 'hr', 'learner']
+        .map((name, i) => ({ id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`, name })));
+    if (url.pathname.endsWith('/plan_role_permissions')) return Response.json([]);
     throw new Error(`Unexpected isolated transport ${url.pathname} ${init?.method}`);
   });
   vi.stubGlobal('fetch', transport);

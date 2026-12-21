@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  readPlanRevisionBundle, stagePlanRevision, stagePlanRevisionBundle, validatePlanRevisionBundle,
+  readPlanRevisionBundle, stagePlanRevisionBundle, validatePlanRevisionBundle,
   type CreditPolicyRegistry,
 } from '../lib/subscriptions';
 
@@ -141,12 +141,6 @@ describe('bundled staging through the existing database client', () => {
     const client = writer();
     await expect(stagePlanRevisionBundle(client, { ...bundle(), includedCredits: null }, registry, actorId)).rejects.toThrow('creditPolicy');
     await expect(stagePlanRevisionBundle(client, bundle(), registry, 'invalid')).rejects.toThrow('actorId');
-    expect(client.rpc).not.toHaveBeenCalled();
-  });
-
-  it('does not allow schema 2 to bypass credit binding using the old adapter', async () => {
-    const client = writer();
-    await expect(stagePlanRevision(client, bundle().draft, registry.catalog, actorId)).rejects.toThrow('requires bundled credit staging');
     expect(client.rpc).not.toHaveBeenCalled();
   });
 

@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { DbClient } from '../lib/db';
 import { fulfillSubscriptionPayment, readSubscriptionPayment, type SubscriptionPaymentInput } from '../lib/subscription-payment';
-const database: DbClient = { query: vi.fn(), queryOne: vi.fn(), rpc: vi.fn(), mutate: vi.fn(), update: vi.fn(), bulkInsert: vi.fn() };
+const database: DbClient = { query: vi.fn(), queryOne: vi.fn(), rpc: vi.fn(), mutate: vi.fn(), update: vi.fn(), remove: vi.fn(), bulkInsert: vi.fn() };
 const input: SubscriptionPaymentInput = { user_id: 'buyer', plan_id: 'plan', razorpay_order_id: 'order', razorpay_payment_id: 'pay', amount: 4999,
   currency: 'INR', billing_cycle: 'yearly', full_name: 'Synthetic Buyer', email: 'buyer@example.invalid' };
 const subscription = { id: 'sub', user_id: 'buyer', organization_id: null, plan_id: 'later_plan', razorpay_payment_id: 'later_payment', status: 'active' };
@@ -11,7 +11,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(database.query).mockResolvedValue([transaction]);
   vi.mocked(database.queryOne).mockResolvedValue(subscription);
-  vi.mocked(database.rpc).mockResolvedValue({ subscription, transaction_id: 'tx', already_fulfilled: false, is_upgrade: false });
+  vi.mocked(database.rpc).mockResolvedValue({ subscription, transaction_id: 'tx', already_fulfilled: false, is_upgrade: false } as never);
 });
 it('delegates activation and payment evidence to one atomic database RPC', async () => {
   await expect(fulfillSubscriptionPayment(database, input)).resolves.toMatchObject({ transaction_id: 'tx' });
@@ -45,7 +45,7 @@ it('returns no fulfillment for a new payment, without manufacturing success', as
   await expect(readSubscriptionPayment(database, input)).resolves.toBeNull();
 });
 it('does not accept success-shaped malformed activation results', async () => {
-  vi.mocked(database.rpc).mockResolvedValue({ success: true });
+  vi.mocked(database.rpc).mockResolvedValue({ success: true } as never);
   await expect(fulfillSubscriptionPayment(database, input)).rejects.toThrow('Invalid subscription fulfillment');
 });
 it('does not forward database row details containing payment proof', async () => {

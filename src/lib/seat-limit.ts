@@ -37,6 +37,15 @@ export async function checkLearnerSeatAvailability(
 		subs.find((s) => typeof s.seat_count === "number");
 
 	if (typeof activeSub?.seat_count !== "number") {
+		if (!subs.length) {
+			// No subscription evidence at all: fail closed. (Subscriptions
+			// that exist without a numeric seat count are grandfathered as
+			// unlimited below, preserving pre-existing orgs.)
+			return {
+				allowed: false, limited: true, used: 0, limit: 0, remaining: 0,
+				message: "An active organization subscription with learner seats is required before adding learners.",
+			};
+		}
 		return { allowed: true, limited: false, used: 0, limit: null, remaining: null };
 	}
 

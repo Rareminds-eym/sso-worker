@@ -1,9 +1,11 @@
 import { subscriptionEntryEnd } from './entry-validity';
 import type { DbClient } from '../db';
 import { validatePlanAuthoringSnapshot } from './authoring-context';
-import { assertLifecycleCapture, decideSubscriptionLifecycle, parseLifecycleCapture, publishedRevisionChanges, readSubscriptionLifecycleAccess, validateSubscriptionLifecyclePolicy, type LifecycleCapture, type LifecycleContext, type LifecycleDecision, type LifecycleOperation, type LifecyclePolicy, type LifecycleQuote, type LifecycleSettlement, type LifecycleState } from './lifecycle';
+import { assertLifecycleCapture, decideSubscriptionLifecycle, parseLifecycleCapture, publishedRevisionChanges, revisionLineageFrom, readSubscriptionLifecycleAccess, subscriptionStateFromColumns, validateSubscriptionLifecyclePolicy, type LifecycleCapture, type LifecycleContext, type LifecycleDecision, type LifecycleOperation, type LifecyclePolicy, type LifecycleQuote, type LifecycleSettlement, type LifecycleState } from './lifecycle';
+import { CommerceRejection } from './commerce';
 import { CatalogPersistenceError, validStagingTimestamp } from './repository';
 import { array, choice, integer, invalid, record, text, uuid } from './validation';
+import { evidenceRows } from './operations-read';
 
 type Database = Pick<DbClient, 'query' | 'queryOne' | 'rpc'>;
 type Subject = LifecycleState['subject'];
@@ -41,9 +43,23 @@ function mirror(row: Record<string, unknown>, state: LifecycleState): void {
     fail('Lifecycle binding differs from existing subscription');
   }
 }
-async function publication(database: Database, state: Pick<LifecycleState, 'planId' | 'revisionId' | 'productId'>) {
-  const rows = await database.query<Record<string, unknown>>('subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan'
+/** The publication lineage of a plan revision (see `approvedRevisionChange`). One read of the plan's events. */
+export async function readRevisionLineage(database: Database, planId: string, revisionId: string) {
+  const rows = await database.query<{ revision_id: unknown; previous_revision_id: unknown }>(
+    `subscription_plan_publication_events?select=revision_id,previous_revision_id&plan_id=eq.${uuid(planId, 'lineage.planId')}&limit=1000`, undefined, 'json-array');
+  if (!Array.isArray(rows)) fail('Publication lineage unavailable');
+  return revisionLineageFrom(rows, uuid(revisionId, 'lineage.revisionId'));
+}
+
+/** Fetch only: the retained publication event for this plan revision. Validate with `publicationFrom`. */
+export function readPublicationRows(database: Database, state: Pick<LifecycleState, 'planId' | 'revisionId'>) {
+  return database.query<Record<string, unknown>>('subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan'
     + `&plan_id=eq.${uuid(state.planId, 'planId')}&revision_id=eq.${uuid(state.revisionId, 'revisionId')}&limit=2`, undefined, 'json-array');
+}
+async function publication(database: Database, state: Pick<LifecycleState, 'planId' | 'revisionId' | 'productId'>) {
+  return publicationFrom(await readPublicationRows(database, state), state);
+}
+function publicationFrom(rows: unknown, state: Pick<LifecycleState, 'planId' | 'revisionId' | 'productId'>) {
   if (!Array.isArray(rows) || rows.length !== 1) fail('Retained publication must resolve exactly once');
   const event = record(rows[0], 'publication', ['plan_id', 'revision_id', 'canonical_plan']);
   const canonical = record(event.canonical_plan, 'publication.canonical', ['id', 'code', 'productId', 'audiences', 'configuration']);
@@ -55,20 +71,39 @@ async function publication(database: Database, state: Pick<LifecycleState, 'plan
 /** Read only explicitly initialized existing rows; a legacy row is never implicitly activated. */
 export async function readSubscriptionLifecycle(database: Database, subscriptionId: string, productId: string, owner: Subject): Promise<{ state: LifecycleState; policy: LifecyclePolicy; activatedAt: number }> {
   const id = uuid(subscriptionId, 'subscriptionId'), product = uuid(productId, 'productId'), expectedSubject = subject(owner);
-  const rows = await database.query<Record<string, unknown>>('subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,metadata,plan_id,plan_revision_id,status,auto_renew,subscription_start_date,subscription_end_date,cancelled_at,lifecycle_state,lifecycle_policy,lifecycle_activated_at'
-    + `&id=eq.${id}&limit=2`, undefined, 'json-array');
+  const stored = subscriptionLifecycleFrom(await readSubscriptionLifecycleRows(database, id), id, product, expectedSubject);
+  return verifyLifecyclePublication(stored, await readPublicationRows(database, stored.state));
+}
+
+/** The full subscription row, including owner and commercial-binding columns. */
+export const subscriptionLifecycleColumns = 'id,user_id,organization_id,is_organization_subscription,product_id,metadata,plan_id,plan_revision_id,status,auto_renew,subscription_start_date,subscription_end_date,cancelled_at,lifecycle_version,trial_ends_at,payment_failed_at,scheduled_change,downgraded_at,validity,lifecycle_policy,lifecycle_activated_at';
+/** Fetch only: the full subscription row. */
+export function readSubscriptionLifecycleRows(database: Database, subscriptionId: string) {
+  return database.query<Record<string, unknown>>(`subscriptions?select=${subscriptionLifecycleColumns}`
+    + `&id=eq.${uuid(subscriptionId, 'subscriptionId')}&limit=2`, undefined, 'json-array');
+}
+
+/** The row checks of `readSubscriptionLifecycle`, on rows fetched by `readSubscriptionLifecycleRows`. */
+export function subscriptionLifecycleFrom(rows: unknown, subscriptionId: string, productId: string, owner: Subject) {
+  const id = uuid(subscriptionId, 'subscriptionId'), product = uuid(productId, 'productId'), expectedSubject = subject(owner);
   if (!Array.isArray(rows) || rows.length !== 1) fail('Subscription must resolve exactly once');
-  const row = rows[0];
-  if (!row || row.lifecycle_state === null || row.lifecycle_policy === null || row.lifecycle_activated_at === null) fail('Subscription lifecycle is not initialized');
+  const row = rows[0] as Record<string, unknown>;
+  if (!row || row.lifecycle_version === null || row.lifecycle_version === undefined || row.lifecycle_policy === null || row.lifecycle_activated_at === null) fail('Subscription lifecycle is not initialized');
   const activatedAt = milliseconds(row.lifecycle_activated_at);
   const now = Date.now();
   if (activatedAt > now) fail('Lifecycle activation is in the future');
-  const { state, policy } = readSubscriptionLifecycleAccess(row.lifecycle_state, row.lifecycle_policy, now);
+  const { state, policy } = readSubscriptionLifecycleAccess(subscriptionStateFromColumns(row, row.lifecycle_policy), row.lifecycle_policy, now);
   if (activatedAt > state.periodStartsAt) fail('Lifecycle activation exceeds period anchor');
   if (state.downgradedAt !== undefined && state.downgradedAt !== null && state.downgradedAt < activatedAt) fail('Lifecycle downgrade precedes activation anchor');
   if (state.id !== id || state.productId !== product || !equal(state.subject, expectedSubject)) fail('Lifecycle subject or product differs');
   mirror(row, state);
-  const published = await publication(database, state);
+  return { row, state, policy, activatedAt };
+}
+
+/** The publication checks of `readSubscriptionLifecycle`, on events fetched by `readPublicationRows`. */
+export function verifyLifecyclePublication(stored: ReturnType<typeof subscriptionLifecycleFrom>, events: unknown) {
+  const { row, state, policy, activatedAt } = stored;
+  const published = publicationFrom(events, state);
   if (!equal(published.configuration.subscription_lifecycle, policy)) fail('Lifecycle policy differs from retained publication');
   const metadata = row.metadata !== null && typeof row.metadata === 'object' ? row.metadata as Record<string, unknown> : {};
   const execution = record(metadata.subscription_execution,'subscription.execution',['audience','subscriptionEndsAt']);
@@ -86,14 +121,22 @@ function commandIdentity(operationId: string, state: unknown, request: unknown, 
     quote: selected(context.quotes, input.quoteId), settlement: selected(context.settlements, input.settlementId), approval: selected(context.approvals, input.approvalId), revisionChanges: context.revisionChanges,
     ...(capture===undefined?{}:{capture:parseLifecycleCapture(capture)}) };
 }
+// Pre-2026-12-09 receipts carry a retired retryAt field (always empty array).
+// Strip it before exact-key validation so historical replays remain readable.
+function decisionRecord(value: unknown, path: string) {
+  const raw = record(value, path, ['expectedVersion','expectedRevisionId','next','access','audit','retryAt']);
+  const { retryAt: _retiredRetryAt, ...decision } = raw;
+  return decision as Record<string, unknown>;
+}
+
 function receipt(value: unknown, identity: ReturnType<typeof commandIdentity>, context: LifecycleContext): LifecycleCommitReceipt {
   const row = record(value, 'receipt', ['operationId','decision','committedAt']);
   if (uuid(row.operationId, 'receipt.operationId') !== identity.operationId || !validStagingTimestamp(row.committedAt)) fail('Lifecycle receipt identity differs');
-  const decision = record(row.decision, 'receipt.decision', ['expectedVersion','expectedRevisionId','next','access','retryAt','audit']);
+  const decision = decisionRecord(row.decision, 'receipt.decision');
   const audit = record(decision.audit, 'receipt.audit', ['operation','actorId','reason','at','policyId','policyVersion']);
   // Reconstruct at the original decision instant so exact replay remains readable after expiry/newer state.
   const expected = decideSubscriptionLifecycle(identity.state, identity.request, identity.policy, { ...context, now: integer(audit.at, 'receipt.audit.at') });
-  if (!equal(row.decision, expected) || milliseconds(row.committedAt) < expected.audit.at || milliseconds(row.committedAt) > Date.now()) fail('Lifecycle receipt decision differs');
+  if (!equal(decision, expected) || milliseconds(row.committedAt) < expected.audit.at || milliseconds(row.committedAt) > Date.now()) fail('Lifecycle receipt decision differs');
   return { operationId: identity.operationId, decision: expected, committedAt: row.committedAt };
 }
 function amountMinor(value: unknown, minorUnit: number): bigint {
@@ -149,14 +192,14 @@ export async function readSubscriptionLifecyclePayment(database: Database, settl
     || amountMinor(tx.amount,currency.minorUnit) !== BigInt(quote.amountMinor) || milliseconds(tx.updated_at) !== settlement.recordedAt
     || !equal(envelope,{ productId: state.productId, quote, settlement, currencyMinorUnit: currency.minorUnit })) fail('Transaction lifecycle evidence differs');
   if(quote.validUntil>now)return {quote,settlement};
-  const load=async(path:string)=>{
-    const rows=await database.query<Record<string,unknown>>(path,undefined,'json-array');
-    if(!Array.isArray(rows)||rows.length!==1)throw new CatalogPersistenceError('Exact retained capture owner required');
+  const load=async(kind:string,filter:string)=>{
+    const rows=await evidenceRows(database,kind,filter);
+    if(rows.length!==1)throw new CatalogPersistenceError('Exact retained capture owner required');
     return rows[0];
   };
-  const captured=await load(`subscription_commerce_captures?select=event_id,quote_id,provider_payment_id,provider_order_id,captured_at_ms,payment_created_at_ms,amount_minor,currency&quote_id=eq.${quote.id}&limit=2`);
-  const issued=await load(`subscription_commerce_quotes?select=quote,provider_order_id&id=eq.${quote.id}&limit=2`);
-  const paid=await load(`subscription_commerce_settlements?select=id,quote_id,subscription_id,product_id,subject,purpose,amount_minor,currency,provider_payment_id,settled_at&id=eq.${settlement.id}&limit=2`);
+  const captured=await load('subscription_commerce_captures',`command->>quote_id=eq.${quote.id}&limit=2`);
+  const issued=await load('subscription_commerce_quotes',`command->>id=eq.${quote.id}&limit=2`);
+  const paid=await load('subscription_commerce_settlements',`command->>id=eq.${settlement.id}&limit=2`);
   const commercial=record(issued.quote,'capture.commercialQuote',['id','actorId','subscriptionId','productId','subject','audience','stateVersion','expectedRevisionId','planId','revisionId','purpose','referenceId','priceId','amountMinor','currency','minorUnit','periodStartsAt','periodEndsAt','createdAt','validUntil']);
   for(const key of ['id','subscriptionId','productId','subject','stateVersion','planId','revisionId','amountMinor','currency','periodStartsAt','periodEndsAt','validUntil'] as const)if(!equal(commercial[key],quote[key]))fail('Captured quote commercial scope differs');
   if(commercial.purpose!==quote.operation||commercial.expectedRevisionId!==state.revisionId||captured.quote_id!==quote.id
@@ -175,13 +218,13 @@ export async function readSubscriptionLifecyclePayment(database: Database, settl
  */
 export async function readSubscriptionLifecycleReplay(database: Database, operationId: string, request: unknown, actorId: string, owner: Subject, productId: string, allowedOperations: ReadonlySet<LifecycleOperation>): Promise<LifecycleCommitReceipt | null> {
   const id = uuid(operationId,'operationId'), actor = uuid(actorId,'actorId'), expectedSubject = subject(owner), product = uuid(productId,'productId');
-  const rows = await database.query<Record<string, unknown>>(`subscription_lifecycle_operations?select=identity,receipt&operation_id=eq.${id}&limit=2`,undefined,'json-array');
-  if (!Array.isArray(rows) || rows.length > 1) fail('Lifecycle operation must resolve at most once');
+  const rows = await evidenceRows(database,'subscription_lifecycle_operations',`operation_id=eq.${id}&limit=2`);
+  if (rows.length > 1) fail('Lifecycle operation must resolve at most once');
   if (!rows.length) return null;
   const saved = record(rows[0].identity,'replay.identity',['operationId','state','request','policy','actorId','subject','quote','settlement','approval','revisionChanges','capture']);
   if (saved.operationId !== id || saved.actorId !== actor || !equal(saved.subject,expectedSubject) || !equal(saved.request,request) || saved.approval !== null) fail('Lifecycle replay conflicts with original identity');
   const rawReceipt = record(rows[0].receipt,'replay.receipt',['operationId','decision','committedAt']);
-  const rawDecision = record(rawReceipt.decision,'replay.decision',['expectedVersion','expectedRevisionId','next','access','retryAt','audit']);
+  const rawDecision = decisionRecord(rawReceipt.decision,'replay.decision');
   const audit = record(rawDecision.audit,'replay.audit',['operation','actorId','reason','at','policyId','policyVersion']);
   const now = integer(audit.at,'replay.audit.at');
   const {state,policy} = readSubscriptionLifecycleAccess(saved.state,saved.policy,now);
@@ -207,7 +250,12 @@ export async function readSubscriptionLifecycleReplay(database: Database, operat
   }
   const payment = saved.quote === null && saved.settlement === null ? null : paymentEvidence(saved.quote,saved.settlement);
   const capture=saved.capture===undefined?undefined:parseLifecycleCapture(saved.capture);
-  const context: LifecycleContext = {now,actorId:actor,subject:expectedSubject,allowedOperations,quotes:new Map(payment === null ? [] : [[payment.quote.id,payment.quote]]),settlements:new Map(payment === null ? [] : [[payment.settlement.id,payment.settlement]]),captures:new Map(capture===undefined?[]:[[capture.settlementId,capture]]),approvals:new Map(),publishedRevisions:publications,targetPolicies:new Map([[next.revisionId,targetPolicy]]),revisionChanges};
+  // The decision is reconstructed with the same lineage rule it was made with.
+  const revisionLineage = new Map(audit.operation === 'upgrade' || audit.operation === 'downgrade'
+    ? await Promise.all([[next.revisionId, readRevisionLineage(database, next.planId, next.revisionId)] as const,
+      [state.revisionId, readRevisionLineage(database, state.planId, state.revisionId)] as const]
+      .map(async ([id, read]) => [id, await read] as [string, string[]])) : []);
+  const context: LifecycleContext = {now,actorId:actor,subject:expectedSubject,allowedOperations,quotes:new Map(payment === null ? [] : [[payment.quote.id,payment.quote]]),settlements:new Map(payment === null ? [] : [[payment.settlement.id,payment.settlement]]),captures:new Map(capture===undefined?[]:[[capture.settlementId,capture]]),approvals:new Map(),publishedRevisions:publications,targetPolicies:new Map([[next.revisionId,targetPolicy]]),revisionChanges,revisionLineage};
   const identity = commandIdentity(id,state,request,policy,context);
   if (!equal(saved,identity)) fail('Lifecycle replay identity is malformed');
   return receipt(rawReceipt,identity,context);
@@ -226,26 +274,25 @@ export function prepareLifecycleCommit(operationId: string, state: LifecycleStat
 export async function commitSubscriptionLifecycle(database: Database, operationId: string, state: LifecycleState, request: unknown, policy: LifecyclePolicy, context: LifecycleContext): Promise<LifecycleCommitReceipt> {
   const identity = commandIdentity(operationId, state, request, policy, context);
   stable(identity);
-  const existing = await database.query<Record<string, unknown>>(`subscription_lifecycle_operations?select=identity,receipt&operation_id=eq.${identity.operationId}&limit=2`, undefined, 'json-array');
-  if (!Array.isArray(existing) || existing.length > 1) fail('Lifecycle operation must resolve at most once');
+  const existing = await evidenceRows(database,'subscription_lifecycle_operations',`operation_id=eq.${identity.operationId}&limit=2`);
+  if (existing.length > 1) fail('Lifecycle operation must resolve at most once');
   if (existing.length === 1) {
-    if (!equal(existing[0].identity, identity)) fail('Lifecycle replay conflicts with original identity');
+    if (!equal(existing[0].identity, identity)) throw new CommerceRejection('operation_conflict', 'Lifecycle replay conflicts with original identity');
     return receipt(existing[0].receipt, identity, context);
   }
   const decision = decideSubscriptionLifecycle(state, request, policy, context);
   const current = await readSubscriptionLifecycle(database, state.id, state.productId, state.subject);
-  if (!equal(current.state, state) || !equal(current.policy, policy)) fail('Stale lifecycle state or policy');
+  if (!equal(current.state, state) || !equal(current.policy, policy)) throw new CommerceRejection('state_changed', 'Stale lifecycle state or policy');
   const retained = await publication(database,state);
-  if (!equal(retained.configuration.subscription_revision_changes,context.revisionChanges)) fail('Revision direction differs from retained publication');
+  if (!equal(retained.configuration.subscription_revision_changes,context.revisionChanges)) throw new CommerceRejection('state_changed', 'Revision direction differs from retained publication');
   for (const candidate of [decision.next, ...(decision.next.scheduledChange === null ? [] : [decision.next.scheduledChange])]) {
     const target = await publication(database,candidate);
     if (!equal(target.configuration.subscription_lifecycle,policy)) fail('Target lifecycle policy differs');
   }
-  if (identity.approval !== null || ((decision.audit.operation === 'suspend' && policy.suspensionApprovalRequired) || (decision.audit.operation === 'reactivate' && policy.reactivationApprovalRequired))) fail('Lifecycle approval owner is unavailable');
   if (identity.settlement !== null) {
     const settlement = context.settlements.get(String((identity.settlement as { id: string }).id));
     const quote = context.quotes.get(String((identity.quote as { id: string }).id));
-    if (!settlement || !quote || settlement.kind !== 'verified_payment') fail('Approved invoice owner is unavailable');
+    if (!settlement || !quote || settlement.kind !== 'verified_payment') fail('Verified payment settlement evidence required');
     const verified = await readSubscriptionLifecyclePayment(database,settlement.id,quote.id,state,context.now);
     const capture=context.captures?.get(settlement.id);
     if (!equal(verified,{quote,settlement,...(capture===undefined?{}:{capture})})) fail('Transaction lifecycle evidence differs from owner context');

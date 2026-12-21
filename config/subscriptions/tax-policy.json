@@ -12,6 +12,6 @@
     { "name": "IGST", "rateBasisPoints": 1800 }
   ],
   "priceDisplay": "exclusive",
-  "supplierGstin": null,
+  "supplierGstin": "29AAJCR7343H1ZY",
   "sacCode": null
 }

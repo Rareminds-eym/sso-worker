@@ -4,6 +4,8 @@ import { hashPassword } from "../lib/hash";
 import { publishSyncEvent } from "../lib/sync-queue";
 import { validatePassword } from "../lib/validate";
 import type { Env } from "../types";
+import { executeSubscriptionCommerce, recordSubscriptionCommerceEntryContract } from "../lib/subscriptions/commerce-persistence";
+import { commitSubscriptionLifecycle, readSubscriptionLifecycle } from "../lib/subscriptions/lifecycle-persistence";
 
 /**
  * The retained Hybrid plan is the one recorded by the signed catalog adoption (owner decision 1a); its canonical
@@ -107,6 +109,73 @@ function validateHybridTerms(data: HybridTerms): void {
  * (existing org) and `performCreateHybridOrganization` (new org). Assumes
  * the organization row already exists and terms have been validated.
  */
+async function activateHybridContract(
+	env: Env,
+	ctx: ExecutionContext,
+	database: DbClient,
+	organization: { id: string; name: string; metadata?: Record<string, unknown> },
+	terms: HybridTerms & { features: string[] },
+	adminUserId: string,
+	startsAt: number,
+	endsAt: number,
+	sourceSubscriptionId: string | null,
+): Promise<{ subscriptionId: string; subscription: Record<string, unknown> }> {
+	const hybridPlan = await readAdoptedHybridPlan(database);
+	if (!hybridPlan) {
+		throw new Error("Hybrid plan is unavailable: no active adopted Hybrid catalog offer.");
+	}
+	const organizationType = (organization.metadata?.organization_type as string) || null;
+	if (!organizationType || !(organizationType in ORG_TYPE_TO_ADMIN_ROLE)) {
+		throw new Error("organization_type is required for Gen2 Hybrid activation");
+	}
+	const publication = await database.queryOne<{ revision_id: string }>(
+		`subscription_plan_publications?select=revision_id&plan_id=eq.${hybridPlan.id}`,
+	);
+	if (!publication?.revision_id) {
+		throw new Error("Hybrid plan has no published revision");
+	}
+	const contractId = crypto.randomUUID();
+	const subscriptionId = crypto.randomUUID();
+	const operationId = crypto.randomUUID();
+	await recordSubscriptionCommerceEntryContract(database, adminUserId, hybridPlan.product_id, {
+		schemaVersion: 1,
+		id: contractId,
+		productId: hybridPlan.product_id,
+		revisionId: publication.revision_id,
+		subject: { kind: "organization", id: organization.id },
+		audience: organizationType,
+		startsAt,
+		endsAt,
+		includedLearnerCapacity: terms.seat_count,
+		sourceSubscriptionId,
+		sourceEvidence: {
+			activation_source: "admin_grant",
+			negotiatedAmount: terms.plan_amount,
+			billingCycle: terms.billing_cycle || "annual",
+			notes: terms.notes || null,
+			features: terms.features,
+			activatedBy: adminUserId,
+		},
+	});
+	const actor = {
+		actorId: adminUserId,
+		subject: { kind: "organization" as const, id: organization.id },
+		audience: organizationType,
+	};
+	await executeSubscriptionCommerce(database, undefined, actor, hybridPlan.product_id, operationId, {
+		kind: "activate",
+		subscriptionId,
+		subject: { kind: "organization", id: organization.id },
+		expectedVersion: 0,
+		expectedRevisionId: publication.revision_id,
+		contractId,
+	});
+	const subscription = (await database.queryOne<Record<string, unknown>>(
+		`subscriptions?id=eq.${encodeURIComponent(subscriptionId)}`,
+	)) ?? { id: subscriptionId };
+	return { subscriptionId, subscription };
+}
+
 async function activateHybridForOrganization(
 	env: Env,
 	ctx: ExecutionContext,
@@ -132,7 +201,6 @@ async function activateHybridForOrganization(
 
 	const billingCycle = terms.billing_cycle || "annual";
 	const now = new Date();
-	const endDate = addMonths(now, parseDurationMonths(billingCycle));
 	const organizationType = (organization.metadata?.organization_type as string) || null;
 	const adminRoleForFeatures = organizationType && organizationType in ORG_TYPE_TO_ADMIN_ROLE
 		? ORG_TYPE_TO_ADMIN_ROLE[organizationType as HybridOrgType]
@@ -140,44 +208,17 @@ async function activateHybridForOrganization(
 	const features = adminRoleForFeatures
 		? await sanitizeHybridFeatures(database, HYBRID_FEATURE_PRODUCT_CODE, adminRoleForFeatures, terms.features)
 		: [];
+	const endsAt = billingCycle === "lifetime"
+		? now.getTime() + 100 * 365 * 86400000
+		: addMonths(now, parseDurationMonths(billingCycle)).getTime();
 
-	const subscription = await database.mutate("subscriptions", {
-		// user_id MUST be the org's owner, not the sp-dash admin who activated
-		// this — skillpassport's subscription_cache.user_id has a hard FK to
-		// users_shadow(id), which is only ever populated for real
-		// customer/learner/owner accounts, never for internal sp-dash admins.
-		// Using the admin's id here silently breaks the shadow-sync (FK
-		// violation), which is exactly what caused the "still on plans page
-		// after activation" bug — see the git history for details.
-		user_id: subscriptionUserId,
-		plan_id: hybridPlan.id,
-		plan_code: hybridPlan.plan_code,
-		plan_type: hybridPlan.name,
-		plan_amount: terms.plan_amount,
-		billing_cycle: billingCycle,
-		features,
-		full_name: organization.name,
-		email: contactEmail,
-		status: "active",
-		auto_renew: billingCycle !== "lifetime",
-		subscription_start_date: now.toISOString(),
-		subscription_end_date: billingCycle === "lifetime" ? null : endDate.toISOString(),
-		organization_id: organization.id,
-		organization_type: organizationType,
-		seat_count: terms.seat_count,
-		is_organization_subscription: true,
-		is_bulk_purchase: true,
-		product_id: hybridPlan.product_id ?? null,
-		purchased_by: adminUserId,
-		metadata: {
-			activation_source: "admin_grant",
-			activated_by: adminUserId,
-			notes: terms.notes || null,
-		},
-	});
+	const { subscriptionId, subscription } = await activateHybridContract(
+		env, ctx, database, organization,
+		{ ...terms, features }, adminUserId, now.getTime(), endsAt, null,
+	);
 
 	publishSyncEvent(env.SYNC_QUEUE, ctx, "subscription.created", {
-		id: (subscription as { id: string }).id,
+		id: subscriptionId,
 		user_id: subscriptionUserId,
 		organization_id: organization.id,
 		organization_type: organizationType,
@@ -189,7 +230,7 @@ async function activateHybridForOrganization(
 		features,
 		status: "active",
 		subscription_start_date: now.toISOString(),
-		subscription_end_date: billingCycle === "lifetime" ? null : endDate.toISOString(),
+		subscription_end_date: billingCycle === "lifetime" ? null : new Date(endsAt).toISOString(),
 		is_organization_subscription: true,
 		seat_count: terms.seat_count,
 		assigned_seats: 0,
@@ -197,7 +238,7 @@ async function activateHybridForOrganization(
 		updated_at: now.toISOString(),
 	});
 
-	return subscription as Record<string, unknown>;
+	return subscription;
 }
 
 /**
@@ -303,7 +344,6 @@ export async function performUpdateHybridSubscription(
 
 	const hybridPlan = await readAdoptedHybridPlan(database);
 	if (!hybridPlan) throw new Error("Hybrid plan is unavailable: no active adopted Hybrid catalog offer.");
-	// Find the existing active/pending Hybrid subscription to update.
 	const existing = await database.queryOne<{
 		id: string;
 		user_id: string;
@@ -313,6 +353,7 @@ export async function performUpdateHybridSubscription(
 		status: string;
 		seat_count: number;
 		subscription_end_date: string | null;
+		lifecycle_version: number | null;
 		metadata?: Record<string, unknown>;
 	}>(
 		`subscriptions?organization_id=eq.${encodeURIComponent(organization.id)}&plan_id=eq.${hybridPlan.id}&status=in.(active,pending)`,
@@ -322,12 +363,15 @@ export async function performUpdateHybridSubscription(
 			"No active or pending Hybrid subscription found for this organization. Use createHybridSubscription instead.",
 		);
 	}
+	if (existing.lifecycle_version === null || existing.lifecycle_version === undefined) {
+		throw new Error(
+			"Legacy Hybrid subscription cannot be renegotiated in place; migrate it to a Gen2 contract first.",
+		);
+	}
 
-	// Usage lives in SkillPassport's database. Until a coordinated reduction
-  // workflow exists, an ordinary terms edit must never lower the source limit.
-  if (!Number.isInteger(existing.seat_count) || data.seat_count < existing.seat_count) {
-    throw new Error("Seat reductions require a coordinated contract change; terms edits can only keep or increase seats.");
-  }
+	if (!Number.isInteger(existing.seat_count) || data.seat_count < existing.seat_count) {
+		throw new Error("Seat reductions require a coordinated contract change; terms edits can only keep or increase seats.");
+	}
 
 	const billingCycle = data.billing_cycle || "annual";
 	const now = new Date();
@@ -340,48 +384,65 @@ export async function performUpdateHybridSubscription(
 		? await sanitizeHybridFeatures(database, HYBRID_FEATURE_PRODUCT_CODE, adminRoleForFeatures, data.features)
 		: [];
 
-	// A terms edit does not renew or clear the current entitlement period.
-	const updatedFields: Record<string, unknown> = {
-		plan_amount: data.plan_amount,
-		seat_count: data.seat_count,
-		billing_cycle: billingCycle,
-		features,
-		auto_renew: billingCycle !== "lifetime",
-		metadata: {
-			...(existing.metadata || {}),
-			activation_source: "admin_grant",
-			last_updated_by: data.admin_user_id,
-			last_updated_at: now.toISOString(),
-			notes: data.notes !== undefined ? data.notes : existing.metadata?.notes ?? null,
+	// Gen2 renegotiation: cancel the current subscription, then activate a replacement
+	// contract preserving the original entitlement window. Negotiated features are recorded
+	// as contract evidence; plan grants come from the published Hybrid revision.
+	const subject = { kind: "organization" as const, id: organization.id };
+	const { state, policy } = await readSubscriptionLifecycle(database, existing.id, hybridPlan.product_id, subject);
+	await commitSubscriptionLifecycle(
+		database,
+		crypto.randomUUID(),
+		state,
+		{
+			operation: "cancel",
+			subscriptionId: existing.id,
+			subject,
+			expectedVersion: state.version,
+			expectedRevisionId: state.revisionId,
+			reason: "Hybrid terms renegotiation",
 		},
-	};
-
-	await database.update(
-		"subscriptions",
-		{ id: `eq.${encodeURIComponent(existing.id)}` },
-		updatedFields,
+		policy,
+		{
+			now: Date.now(),
+			actorId: data.admin_user_id,
+			subject,
+			allowedOperations: new Set(["cancel"]),
+			quotes: new Map(),
+			settlements: new Map(),
+			approvals: new Map(),
+			publishedRevisions: new Map([
+				[state.revisionId, { planId: state.planId, revisionId: state.revisionId, productId: state.productId }],
+			]),
+			revisionChanges: [],
+		},
+	);
+	const endsAt = state.periodEndsAt ?? state.periodStartsAt + 100 * 365 * 86400000;
+	const { subscriptionId } = await activateHybridContract(
+		env, ctx, database, organization,
+		{ ...data, billing_cycle: billingCycle, features },
+		data.admin_user_id, state.periodStartsAt, endsAt, existing.id,
 	);
 
 	publishSyncEvent(env.SYNC_QUEUE, ctx, "subscription.updated", {
-		id: existing.id,
+		id: subscriptionId,
 		user_id: existing.user_id,
 		organization_id: organization.id,
 		organization_type: organizationType,
-		plan_id: existing.plan_id,
-		plan_code: existing.plan_code,
-		plan_type: existing.plan_type,
+		plan_id: hybridPlan.id,
+		plan_code: hybridPlan.plan_code,
+		plan_type: hybridPlan.name,
 		plan_amount: data.plan_amount,
 		billing_cycle: billingCycle,
 		features,
-		status: existing.status,
+		status: "active",
 		subscription_end_date: existing.subscription_end_date,
-		auto_renew: updatedFields.auto_renew,
+		auto_renew: billingCycle !== "lifetime",
 		is_organization_subscription: true,
 		seat_count: data.seat_count,
 		updated_at: now.toISOString(),
 	});
 
-	return { id: existing.id, ...updatedFields, subscription_end_date: existing.subscription_end_date };
+	return { id: subscriptionId, plan_amount: data.plan_amount, seat_count: data.seat_count, billing_cycle: billingCycle, features, subscription_end_date: existing.subscription_end_date };
 }
 
 /**

@@ -4,10 +4,21 @@ const io = vi.hoisted(() => ({ token: vi.fn(), query: vi.fn(), rpc: vi.fn(), lif
 vi.mock('../lib/subscriptions/credit-occurrences', () => ({ prepareIncludedCreditRefresh: io.refresh }));
 vi.mock('../lib/jwt', () => ({ verifyAccessToken: io.token }));
 vi.mock('../lib/db', () => ({ db: () => ({ query: io.query, rpc: io.rpc }) }));
-vi.mock('../lib/subscriptions/lifecycle-persistence', () => ({ readSubscriptionLifecycle: io.lifecycle, commitSubscriptionLifecycle: io.commit, readSubscriptionLifecyclePayment: io.payment, readSubscriptionLifecycleReplay: io.replay }));
+// The subscription row and publication event are fetched through the shared query mock; io.lifecycle
+// stands in for the lifecycle row checks (state, policy, activation) on that row.
+vi.mock('../lib/subscriptions/lifecycle-persistence', () => ({
+  readSubscriptionLifecycleRows: (database: { query: (path: string) => unknown }, id: string) => database.query(`subscriptions?id=eq.${id}`),
+  readPublicationRows: (database: { query: (path: string) => unknown }) => database.query('subscription_plan_publication_events?'),
+  subscriptionLifecycleFrom: (...args: unknown[]) => io.lifecycle(...args),
+  verifyLifecyclePublication: ({ state, policy, activatedAt }: Record<string, unknown>) => ({ state, policy, activatedAt }),
+  commitSubscriptionLifecycle: io.commit, readSubscriptionLifecyclePayment: io.payment, readSubscriptionLifecycleReplay: io.replay }));
 vi.mock('../lib/subscriptions/publication', () => ({ preparePublishedIncludedCreditOccurrence: io.occurrence }));
 vi.mock('../lib/subscriptions/revision-bundle', () => ({ readPlanRevisionBundle: io.bundle }));
-vi.mock('../lib/subscriptions/commerce-persistence', () => ({ readRefundCancellation: io.refunded, readSubscriptionCommerceFreeze: io.frozen, readSettledRetake: io.retake, executeSubscriptionCommerce: io.commerce }));
+// io.refunded / io.frozen resolve to the checked flag, so the check passes the fetched value through.
+vi.mock('../lib/subscriptions/commerce-persistence', () => ({
+  readRefundCancellationRows: () => io.refunded(), refundCancellationFrom: (flag: unknown) => flag,
+  readCommerceFreezeRows: () => io.frozen(), commerceFreezeFrom: (flag: unknown) => flag,
+  readSettledRetake: io.retake, executeSubscriptionCommerce: io.commerce }));
 import { currentSubscriptionExecution, subscriptionActionContext, prepareSubscriptionRetakeSettlement, executeSubscriptionCommerce, executeSubscriptionLifecycle, prepareSubscriptionCreditExecution, readSubscriptionExecution, SubscriptionExecutionDenied } from '../lib/subscriptions/credit-execution';
 import type { Env } from '../types';
 
@@ -28,6 +39,14 @@ const env = {} as Env;
 const request = () => ({ kind: 'consume', subscriptionId: subscription, recipientId: actor, poolKey: 'synthetic_pool',
   actionKey: 'synthetic_action', operationId });
 const settings = () => canonical.configuration as Record<string, unknown>;
+const opRoles = () => (canonical.configuration as { subscription_execution: { operationRoles: Record<string, string[]> } }).subscription_execution.operationRoles;
+/** Phase D mock: plan_role_permissions rows as the backfill migration produces them. */
+function permissionRows(operationRoles: Record<string, string[]>) {
+  const effective = { ...operationRoles };
+  if (!effective.reactivate && effective.cancel) effective.reactivate = effective.cancel;
+  return Object.entries(effective).flatMap(([operation, roles]) =>
+    roles.map(role => ({ permission_key: `subscription.${operation}`, role_id: { name: role } })));
+}
 describe('owner-authorized refresh through the existing private credit RPC', () => {
   const refresh = () => ({ kind: 'refresh', subscriptionId: subscription, recipientId: actor, ruleId, cursor: null });
   const features = [{ key: 'synthetic_credit', type: 'metered' }];
@@ -41,7 +60,7 @@ describe('owner-authorized refresh through the existing private credit RPC', () 
     }), []);
   });
   it.each(['read_only', 'refunded', 'frozen', 'wrong_role', 'foreign_recipient'])('denies %s before preparing refresh authority', async scenario => {
-    if (scenario === 'read_only') io.lifecycle.mockResolvedValue({ state: { ...state(), periodEndsAt: now - 1 }, policy: policy(), activatedAt: now - 1000 });
+    if (scenario === 'read_only') io.lifecycle.mockReturnValue({ state: { ...state(), periodEndsAt: now - 1 }, policy: policy(), activatedAt: now - 1000 });
     if (scenario === 'refunded') io.refunded.mockResolvedValue(true);
     if (scenario === 'frozen') io.frozen.mockResolvedValue(true);
     if (scenario === 'wrong_role') live.roles = ['wrong_role'];
@@ -53,6 +72,37 @@ describe('owner-authorized refresh through the existing private credit RPC', () 
     await expect(prepareSubscriptionCreditExecution(env, 'signed', product, { ...refresh(), occurrenceIndex: 9 }, features)).rejects.toThrow('derives due');
     await expect(prepareSubscriptionCreditExecution(env, 'signed', product, { ...request(), cursor: 1 }, [])).rejects.toThrow('refresh only');
     expect(io.refresh).not.toHaveBeenCalled();
+  });
+
+  it.each(['recruiter.contact.unlock', 'recruiter.job.boost'])('prepares %s without granting generic allocation or standalone debit', async actionKey => {
+    const audience = 'recruitment';
+    canonical.audiences = [audience];
+    row = { ...row, is_organization_subscription: true, organization_id: org,
+      metadata: { subscription_execution: { audience, subscriptionEndsAt: now + 2000 } } };
+    io.lifecycle.mockReturnValue({ state: { ...state(), subject: { kind: 'organization', id: org } },
+      policy: policy(), activatedAt: now - 1000 });
+    settings().subscription_credit_authoring = { schemaVersion: 1,
+      pools: [{ key: 'synthetic_pool', featureKey: 'synthetic_credit', recipient: 'organization', audiences: [audience] }], timePolicies: [] };
+    settings().subscription_execution = { schemaVersion: 1, operationRoles: { consume: ['configured_role'] },
+      recipientRoles: {}, consumptionTariffs: [{ actionKey, poolKey: 'synthetic_pool', featureKey: 'synthetic_credit', amount: 1, spendingOrder: 'expires_first' }] };
+    settings().subscription_actions = { schemaVersion: 1, bindings: [{ actionKey, featureKey: 'synthetic_credit', mode: 'write' }] };
+    io.bundle.mockResolvedValue({ bundle: { draft: { plan: { id: plan } }, includedCredits: { rules: [{
+      id: ruleId, poolKey: 'synthetic_pool', audiences: [audience], cadence: { kind: 'subscription_period' },
+      quantity: { kind: 'finite', value: 7 }, expiry: { kind: 'allocation_period_end' },
+    }] } } });
+    const page = { occurrences: [], nextCursor: null };
+    io.refresh.mockResolvedValue(page);
+    const debit = { ...request(), actionKey, recipientId: org };
+    const due = { ...refresh(), recipientId: org };
+    await expect(prepareSubscriptionCreditExecution(env, 'signed', product, debit, features)).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
+    await expect(prepareSubscriptionCreditExecution(env, 'signed', product, due, features)).rejects.toThrow();
+    await expect(prepareSubscriptionCreditExecution(env, 'signed', product, { ...debit, kind: 'resource_consume' }, features))
+      .resolves.toMatchObject({ kind: 'consume', command: { actionKey, amount: 1, recipient: { kind: 'organization', id: org } } });
+    await expect(prepareSubscriptionCreditExecution(env, 'signed', product, { ...due, kind: 'resource_refresh', actionKey }, features))
+      .resolves.toEqual({ kind: 'refresh', actorId: actor, ...page });
+    await expect(prepareSubscriptionCreditExecution(env, 'signed', product,
+      { ...due, kind: 'resource_refresh', actionKey, recipientId: actor }, features)).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
+    expect(io.refresh).toHaveBeenCalledTimes(1);
   });
 });
 beforeEach(() => {
@@ -74,8 +124,9 @@ beforeEach(() => {
   } };
   io.query.mockImplementation(async (path: string) => path.startsWith('users?') ? [user]
     : path.startsWith('subscriptions?') ? [row]
+    : path.startsWith('plan_role_permissions?') ? permissionRows(opRoles())
     : path.startsWith('subscription_plan_publication_events?') ? [{ plan_id: plan, revision_id: revision, canonical_plan: canonical }] : []);
-  io.lifecycle.mockResolvedValue({ state: state(), policy: policy(), activatedAt: now - 1000 });
+  io.lifecycle.mockReturnValue({ state: state(), policy: policy(), activatedAt: now - 1000 });
   io.replay.mockResolvedValue(null);
   io.bundle.mockResolvedValue({ bundle: { draft: { plan: { id: plan } }, includedCredits: { rules: [{ id: ruleId, poolKey: 'synthetic_pool' }] } } });
   io.occurrence.mockImplementation(async (...args: unknown[]) => ({ ...(args[5] as object), poolKey: 'synthetic_pool', featureKey: 'synthetic_credit' }));
@@ -133,13 +184,13 @@ describe('subscription execution owner authority', () => {
     if (scenario === 'foreign_product') previous.productId = org;
     if (scenario === 'wrong_revision') previous.revisionId = org;
     if (scenario === 'future_version') previous.version = 3;
-    io.lifecycle.mockResolvedValue({ state: { ...state(), version: 2, ...(scenario === 'suspended' ? { status: 'paused' } : {}),
+    io.lifecycle.mockReturnValue({ state: { ...state(), version: 2, ...(scenario === 'suspended' ? { status: 'paused' } : {}),
       ...(scenario === 'read_only' ? { periodEndsAt: now - 100 } : {}) }, policy: policy(), activatedAt: now - 1000 });
     if (scenario === 'refunded') io.refunded.mockResolvedValue(true);
     const original = io.query.getMockImplementation()!;
-    io.query.mockImplementation((path: string) => path.startsWith('subscription_lifecycle_operations?')
-      ? Promise.resolve(scenario === 'missing_operation' ? [] : [scenario === 'transition'
-        ? { kind: 'transition', receipt: { decision: { next: previous } } } : { kind: 'initialize', receipt: { state: previous } }])
+    io.query.mockImplementation((path: string) => path.startsWith('subscription_operations?')
+      ? Promise.resolve(scenario === 'missing_operation' ? [] : [{ command: scenario === 'transition'
+        ? { kind: 'transition', receipt: { decision: { next: previous } } } : { kind: 'initialize', receipt: { state: previous } } }])
       : path.startsWith('subscription_plan_publication_events?') && path.includes(`revision_id=eq.${historicalRevision}`)
         ? Promise.resolve(scenario === 'missing_publication' ? [] : [{ plan_id: plan, revision_id: historicalRevision, canonical_plan: historicalPlan }]) : original(path));
     const result = prepareSubscriptionCreditExecution(env, 'signed', product, { kind: 'history_pools', subscriptionId: subscription, revisionId: historicalRevision }, []);
@@ -167,11 +218,11 @@ describe('subscription execution owner authority', () => {
     if (scenario === 'foreign_payer') quote.actorId = org;
     if (scenario === 'foreign_source') quote.referenceId = org;
     if (scenario === 'different_amount') quote.amountMinor++;
-    if (scenario === 'read_only') io.lifecycle.mockResolvedValue({ state: { ...state(), periodEndsAt: now - 100 }, policy: policy(), activatedAt: now - 1000 });
+    if (scenario === 'read_only') io.lifecycle.mockReturnValue({ state: { ...state(), periodEndsAt: now - 100 }, policy: policy(), activatedAt: now - 1000 });
     io.retake.mockResolvedValue(settlement);
     if (scenario === 'owner_outage') io.retake.mockRejectedValue(new Error('Retake owner unavailable'));
     const originalQuery = io.query.getMockImplementation()!;
-    io.query.mockImplementation((path: string) => path.startsWith('subscription_commerce_quotes?') ? Promise.resolve([{ quote }]) : originalQuery(path));
+    io.query.mockImplementation((path: string) => path.startsWith('subscription_operations?') ? Promise.resolve([{ command: { id: plan, quote } }]) : originalQuery(path));
     const result = prepareSubscriptionRetakeSettlement(env, 'signed', product, { subscriptionId: subscription, settlementId: operationId, referenceId: ruleId });
     if (scenario === 'valid') {
       expect(await result).toEqual({ schemaVersion: 1, actorId: actor, subscriptionId: subscription, productId: product,
@@ -299,7 +350,7 @@ describe('subscription execution owner authority', () => {
     await expect(readSubscriptionExecution(env, 'signed', subscription, product)).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
   });
   it('propagates owner outage without legacy balance or cached state', async () => {
-    io.lifecycle.mockRejectedValue(new Error('unavailable'));
+    io.lifecycle.mockImplementation(() => { throw new Error('unavailable'); });
     await expect(prepareSubscriptionCreditExecution(env, 'signed', product, request(), [])).rejects.toThrow('unavailable');
     expect(io.occurrence).not.toHaveBeenCalled();
   });
@@ -311,14 +362,14 @@ describe('subscription execution owner authority', () => {
     await expect(prepareSubscriptionCreditExecution(env, 'signed', product, request(), [])).rejects.toThrow('explicit tariff');
   });
   it('evaluates current expiry at read time and refuses new spending', async () => {
-    io.lifecycle.mockResolvedValue({ state: { ...state(), periodEndsAt: now - 100 }, policy: policy(), activatedAt: now - 1000 });
+    io.lifecycle.mockReturnValue({ state: { ...state(), periodEndsAt: now - 100 }, policy: policy(), activatedAt: now - 1000 });
     expect((await currentSubscriptionExecution(env, 'signed', subscription, product)).access).toBe('read_only');
     await expect(prepareSubscriptionCreditExecution(env, 'signed', product, request(), [])).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
   });
   it.each([0, 149, 150, 899])('permits credit reads but no new mutations %i after finite-policy expiry', async elapsed => {
     const retained = { ...policy(), graceAccess: 'read_only', graceDurationMs: 150, readOnlyDurationMs: 900 };
     settings().subscription_lifecycle = retained;
-    io.lifecycle.mockResolvedValue({ state: { ...state(), downgradedAt: null, periodEndsAt: now - elapsed }, policy: retained, activatedAt: now - 1000 });
+    io.lifecycle.mockReturnValue({ state: { ...state(), downgradedAt: null, periodEndsAt: now - elapsed }, policy: retained, activatedAt: now - 1000 });
     expect((await currentSubscriptionExecution(env, 'signed', subscription, product)).access).toBe('read_only');
     expect(await prepareSubscriptionCreditExecution(env, 'signed', product,
       { kind: 'usage', subscriptionId: subscription, recipientId: actor, poolKey: 'synthetic_pool' }, []))
@@ -333,7 +384,7 @@ describe('subscription execution owner authority', () => {
   it.each([[899, 'read_only'], [900, 'suspended']] as const)('enforces downgrade retention %i after the event while the paid period remains active', async (elapsed, access) => {
     const retained = { ...policy(), graceAccess: 'read_only', graceDurationMs: 150, readOnlyDurationMs: 900 };
     settings().subscription_lifecycle = retained;
-    io.lifecycle.mockResolvedValue({ state: { ...state(), downgradedAt: now - elapsed }, policy: retained, activatedAt: now - 1000 });
+    io.lifecycle.mockReturnValue({ state: { ...state(), downgradedAt: now - elapsed }, policy: retained, activatedAt: now - 1000 });
     expect((await currentSubscriptionExecution(env, 'signed', subscription, product)).access).toBe(access);
     await expect(prepareSubscriptionCreditExecution(env, 'signed', product, request(), []))
       .rejects.toBeInstanceOf(SubscriptionExecutionDenied);
@@ -346,7 +397,7 @@ describe('subscription execution owner authority', () => {
   it.each(['usage', 'replay', 'allocation_replay', 'consume', 'allocate'])('denies %s at the finite retention suspension boundary', async kind => {
     const retained = { ...policy(), graceAccess: 'read_only', graceDurationMs: 150, readOnlyDurationMs: 900 };
     settings().subscription_lifecycle = retained;
-    io.lifecycle.mockResolvedValue({ state: { ...state(), downgradedAt: null, periodEndsAt: now - 900 }, policy: retained, activatedAt: now - 1000 });
+    io.lifecycle.mockReturnValue({ state: { ...state(), downgradedAt: null, periodEndsAt: now - 900 }, policy: retained, activatedAt: now - 1000 });
     expect((await currentSubscriptionExecution(env, 'signed', subscription, product)).access).toBe('suspended');
     const input = kind === 'usage' ? { kind, subscriptionId: subscription, recipientId: actor, poolKey: 'synthetic_pool' }
       : kind === 'allocate' || kind === 'allocation_replay' ? { kind, subscriptionId: subscription, recipientId: actor, ruleId, occurrenceIndex: 0 }
@@ -375,7 +426,7 @@ describe('subscription execution owner authority', () => {
   });
   it('binds organization recipients to the actual organization subject', async () => {
     row.is_organization_subscription = true; row.organization_id = org;
-    io.lifecycle.mockResolvedValue({ state: { ...state(), subject: { kind: 'organization', id: org } }, policy: policy(), activatedAt: now - 1000 });
+    io.lifecycle.mockReturnValue({ state: { ...state(), subject: { kind: 'organization', id: org } }, policy: policy(), activatedAt: now - 1000 });
     const config = settings().subscription_credit_authoring as { pools: { recipient: string }[] };
     config.pools[0].recipient = 'organization';
     expect(await prepareSubscriptionCreditExecution(env, 'signed', product, { ...request(), recipientId: org }, []))
@@ -384,13 +435,14 @@ describe('subscription execution owner authority', () => {
   });
   it('requires explicit managed-recipient roles and an active live eligible membership', async () => {
     row.is_organization_subscription = true; row.organization_id = org;
-    io.lifecycle.mockResolvedValue({ state: { ...state(), subject: { kind: 'organization', id: org } }, policy: policy(), activatedAt: now - 1000 });
+    io.lifecycle.mockReturnValue({ state: { ...state(), subject: { kind: 'organization', id: org } }, policy: policy(), activatedAt: now - 1000 });
     (settings().subscription_credit_authoring as { pools: { recipient: string }[] }).pools[0].recipient = 'managed_learner';
     (settings().subscription_execution as Record<string, unknown>).recipientRoles = { synthetic_pool: ['learner_role'] };
     io.rpc.mockImplementation(async (_name: string, params: {p_user_id: string}) => params.p_user_id === plan
       ? { membership_status: 'active', roles: ['learner_role'] } : live);
     io.query.mockImplementation(async (path: string) => path.startsWith('users?')
       ? [{ ...user, id: path.includes(plan) ? plan : actor }] : path.startsWith('subscriptions?') ? [row]
+      : path.startsWith('plan_role_permissions?') ? permissionRows(opRoles())
       : [{ plan_id: plan, revision_id: revision, canonical_plan: canonical }]);
     expect(await prepareSubscriptionCreditExecution(env, 'signed', product, { ...request(), recipientId: plan }, []))
       .toMatchObject({ command: { recipient: { kind: 'managed_learner', id: plan } } });
@@ -419,14 +471,14 @@ describe('subscription execution owner authority', () => {
   });
 
   it('authorizes only receipt lookup after expiry without deriving a new tariff or spend', async () => {
-    io.lifecycle.mockResolvedValue({ state: { ...state(), periodEndsAt: now - 100 }, policy: policy(), activatedAt: now - 1000 });
+    io.lifecycle.mockReturnValue({ state: { ...state(), periodEndsAt: now - 100 }, policy: policy(), activatedAt: now - 1000 });
     (settings().subscription_execution as Record<string, unknown>).consumptionTariffs = [];
     expect(await prepareSubscriptionCreditExecution(env, 'signed', product, { ...request(), kind: 'replay' }, []))
       .toMatchObject({ kind: 'replay', actorId: actor, actionKey: 'synthetic_action', operationId, scope: { subscriptionId: subscription } });
   });
 
   it('allows only an owner-derived allocation receipt lookup after expiry', async () => {
-    io.lifecycle.mockResolvedValue({ state: { ...state(), periodEndsAt: now - 100 }, policy: policy(), activatedAt: now - 1000 });
+    io.lifecycle.mockReturnValue({ state: { ...state(), periodEndsAt: now - 100 }, policy: policy(), activatedAt: now - 1000 });
     expect(await prepareSubscriptionCreditExecution(env, 'signed', product,
       { kind: 'allocation_replay', subscriptionId: subscription, recipientId: actor, ruleId, occurrenceIndex: 0 }, [{ key: 'synthetic_credit', type: 'metered' }]))
       .toMatchObject({ kind: 'allocation_replay', actorId: actor });
@@ -436,6 +488,17 @@ describe('subscription execution owner authority', () => {
   it('accepts canonical nullable user metadata without inventing a password-change requirement', async () => {
     user.user_metadata = null;
     expect((await readSubscriptionExecution(env, 'signed', subscription, product)).actorId).toBe(actor);
+  });
+
+  it('allows active educational org learners to read subscription context while denying consume or cancel', async () => {
+    live = { membership_status: 'active', roles: ['learner'] };
+    row = { id: subscription, user_id: actor, organization_id: org, is_organization_subscription: true, product_id: product,
+      metadata: { subscription_execution: { audience: 'school', subscriptionEndsAt: now + 2000 } } };
+    canonical = { ...canonical, audiences: ['school'] };
+    io.lifecycle.mockReturnValue({ state: { ...state(), subject: { kind: 'organization', id: org } }, policy: policy(), activatedAt: now - 1000 });
+    expect((await readSubscriptionExecution(env, 'signed', subscription, product, 'read')).subject).toEqual({ kind: 'organization', id: org });
+    await expect(readSubscriptionExecution(env, 'signed', subscription, product, 'consume')).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
+    await expect(readSubscriptionExecution(env, 'signed', subscription, product, 'cancel')).rejects.toBeInstanceOf(SubscriptionExecutionDenied);
   });
 
 });

@@ -7,12 +7,22 @@ import test from 'node:test';
 import { root, readJson, sourcePath, seedName, renderSeeds, validateCatalog } from '../generate-subscription-seeds.mjs';
 
 const { PGlite } = createRequire(resolve(root, 'sso-worker/package.json'))('@electric-sql/pglite');
+const { uuid_ossp } = createRequire(resolve(root, 'sso-worker/package.json'))('@electric-sql/pglite/contrib/uuid_ossp');
 const catalog = readJson(sourcePath);
 const brd = readJson('sso-worker/config/subscriptions/brd-catalog.json');
 const owners = readJson('sso-worker/config/subscriptions/owner-inputs.json');
 const read = path => readFileSync(resolve(root, path), 'utf8');
 const quote = value => `'${value.replaceAll("'", "''")}'`;
 const seeds = renderSeeds(catalog);
+const enterpriseSeed = '20270330000000_seed_enterprise_starting_prices.sql';
+const repairSeed = '20270330000001_seed_repair_enterprise_revision_ids.sql';
+
+function migration(project, description) {
+  const directory = `${project}/supabase/migrations`;
+  const matches = readdirSync(resolve(root, directory)).filter(name => name.endsWith(`_${description}.sql`));
+  assert.equal(matches.length, 1, `Expected one ${description} migration in ${project}`);
+  return read(`${directory}/${matches[0]}`);
+}
 
 function baselineTable(project, table) {
   const sql = read(`${project}/supabase/migrations/20260526000000_schema.sql`);
@@ -21,7 +31,7 @@ function baselineTable(project, table) {
   return sql.slice(start, sql.indexOf('\n);', start) + 3);
 }
 async function ssoDatabase() {
-  const db = new PGlite();
+  const db = new PGlite({ extensions: { uuid_ossp } });
   await db.exec(`CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;
     CREATE TABLE public.products(id uuid PRIMARY KEY); CREATE TABLE public.users(id uuid PRIMARY KEY);
     ${baselineTable('sso-worker', 'plans')}
@@ -42,7 +52,7 @@ async function ssoDatabase() {
   return db;
 }
 async function appDatabase() {
-  const db = new PGlite();
+  const db = new PGlite({ extensions: { uuid_ossp } });
   await db.exec(`CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;
     ${baselineTable('skillpassport', 'plans_cache')}
     ALTER TABLE public.plans_cache ADD PRIMARY KEY(id), ADD UNIQUE(plan_code);`);
@@ -80,7 +90,10 @@ test('both existing reset scripts discover their environment seed after earlier 
     for (const [environment, script] of [['dev', 'db:reset:dev'], ['production', 'db:reset:prod']]) {
       assert.equal(pkg.scripts[script], `npx supabase db reset --sql-paths "./seed/${environment}/*.sql"`);
       const names = readdirSync(resolve(root, project, 'supabase/seed', environment)).filter(f => f.endsWith('.sql')).sort();
-      assert.equal(names.at(-1), seedName);
+      assert.ok(names.indexOf(seedName) >= 0);
+      assert.ok(names.indexOf(enterpriseSeed) > names.indexOf(seedName));
+      assert.ok(names.indexOf(repairSeed) > names.indexOf(enterpriseSeed));
+      assert.equal(read(`${project}/supabase/seed/${environment}/${repairSeed}`), migration(project, 'rqd_473_repair_enterprise_revision_ids'));
       assert.ok(read(`${project}/supabase/seed/${environment}/${seedName}`) === seeds[project], `Seed differs: ${project}/${environment}`);
     }
   }
@@ -187,4 +200,95 @@ test('application seed preserves generated feature identities and stages exact c
         value_numeric: original.value_numeric === null ? null : String(original.value_numeric), value_text: original.value_text });
     }
   } finally { await db.close(); }
+});
+
+async function currentPublications(db) {
+  return (await db.query(`SELECT p.plan_id, p.revision_id, p.previous_revision_id,
+      d.snapshot, d.included_credits, e.canonical_plan
+    FROM subscription_plan_publications p
+    JOIN subscription_plan_drafts d ON d.id = p.revision_id
+    JOIN subscription_plan_publication_events e ON e.revision_id = p.revision_id
+    ORDER BY p.plan_id`)).rows;
+}
+
+test('RQD-473 forward repair and fresh seed chain preserve commercial terms and cross-database bindings', async () => {
+  const repair = 'rqd_473_repair_enterprise_revision_ids';
+  const ssoRepair = migration('sso-worker', repair);
+  const appRepair = migration('skillpassport', repair);
+  const original = 'rqd_473_enterprise_starting_price_backfill';
+  const supportedUuid = /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+  const enterpriseCount = brd.profiles.filter(p => p.price.kind === 'starting_at'
+    && !Object.hasOwn(owners.selfServeStartingAt, p.reference)).length;
+
+  const empty = new PGlite();
+  try {
+    // The CLI timestamps run before the future-dated publication schema on a clean bootstrap.
+    await empty.exec(ssoRepair);
+    await empty.exec(appRepair);
+  } finally { await empty.close(); }
+
+  for (const path of ['migration', 'dev', 'production']) {
+    const sso = await ssoDatabase();
+    const app = await appDatabase();
+    try {
+      for (const db of [app, sso]) {
+        await db.exec('CREATE SCHEMA extensions; CREATE EXTENSION "uuid-ossp" WITH SCHEMA extensions;');
+      }
+      const sqlFor = (project, description, seed) => path === 'migration'
+        ? migration(project, description) : read(`${project}/supabase/seed/${path}/${seed}`);
+      await app.exec(seeds.skillpassport);
+      await sso.exec(seeds['sso-worker']);
+      await app.exec(sqlFor('skillpassport', original, enterpriseSeed));
+      await sso.exec(sqlFor('sso-worker', original, enterpriseSeed));
+
+      const before = await currentPublications(sso);
+      const rejected = before.filter(row => !supportedUuid.test(row.revision_id));
+      assert.equal(rejected.length, enterpriseCount, 'Positive control: the old backfill must expose four invalid publications');
+      const unchanged = before.filter(row => supportedUuid.test(row.revision_id));
+
+      await app.exec(sqlFor('skillpassport', repair, repairSeed));
+      assert.deepEqual(await currentPublications(sso), before, 'Staging projections must not change live pointers');
+      await sso.exec(sqlFor('sso-worker', repair, repairSeed));
+
+      const after = await currentPublications(sso);
+      assert.equal(after.length, before.length);
+      assert.deepEqual(after.filter(row => unchanged.some(old => old.plan_id === row.plan_id)), unchanged);
+      for (const old of rejected) {
+        const row = after.find(item => item.plan_id === old.plan_id);
+        assert.match(row.revision_id, supportedUuid);
+        assert.match(row.included_credits.id, supportedUuid);
+        assert.notEqual(row.included_credits.id, old.included_credits.id);
+        assert.equal(row.previous_revision_id, old.revision_id);
+        assert.deepEqual(row.snapshot, { ...old.snapshot, id: row.revision_id, revisionNumber: old.snapshot.revisionNumber + 1 });
+        assert.deepEqual(row.included_credits, { ...old.included_credits, id: row.included_credits.id, revisionId: row.revision_id });
+        assert.deepEqual(row.canonical_plan, old.canonical_plan);
+        assert.equal(row.snapshot.purchaseMode, 'contact_sales');
+        assert.deepEqual(row.snapshot.prices, []);
+        assert.ok(row.canonical_plan.configuration.subscription_presentation.salesStartingPrice.amountMinor > 0);
+        const historical = (await sso.query('SELECT snapshot, included_credits FROM subscription_plan_drafts WHERE id = $1', [old.revision_id])).rows[0];
+        assert.deepEqual(historical, { snapshot: old.snapshot, included_credits: old.included_credits });
+        const archivedEvent = (await sso.query('SELECT canonical_plan FROM subscription_plan_publication_events WHERE revision_id = $1', [old.revision_id])).rows[0];
+        assert.deepEqual(archivedEvent.canonical_plan, old.canonical_plan);
+
+        const projectionFor = async id => (await app.query('SELECT projection FROM subscription_plan_projections WHERE revision_id = $1', [id])).rows[0].projection;
+        const previous = await projectionFor(old.revision_id);
+        const repaired = await projectionFor(row.revision_id);
+        assert.deepEqual(repaired, {
+          ...previous,
+          bundle: { ...previous.bundle, draft: row.snapshot, includedCredits: row.included_credits },
+        });
+      }
+
+      await app.exec(sqlFor('skillpassport', repair, repairSeed));
+      await sso.exec(sqlFor('sso-worker', repair, repairSeed));
+      assert.deepEqual(await currentPublications(sso), after);
+      assert.equal((await app.query('SELECT count(*)::int AS count FROM subscription_plan_projections')).rows[0].count,
+        catalog.application.projections.length + 2 * enterpriseCount);
+      assert.equal((await sso.query('SELECT count(*)::int AS count FROM subscription_plan_publication_events')).rows[0].count,
+        catalog.sso.publications.length + 2 * enterpriseCount);
+    } finally {
+      await sso.close();
+      await app.close();
+    }
+  }
 });

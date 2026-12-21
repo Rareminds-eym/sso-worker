@@ -4,6 +4,7 @@ import { hashPassword, hashToken, verifyPassword } from "../lib/hash";
 import { validatePassword } from "../lib/validate";
 import { audit } from "../lib/audit";
 import { endpointRateLimit } from "../lib/rate-limit";
+import { ADMIN_ROLE_NAMES, PLATFORM_ROLE_NAMES } from "./permissions";
 
 /**
  * Pure business logic for changing password (extracted for RPC)
@@ -116,7 +117,6 @@ export async function performAdminResetPassword(
   ctx: ExecutionContext,
   params: {
     admin_user_id: string;
-    admin_roles: string[];
     admin_org_id?: string;
     target_user_id: string;
     new_password: string;
@@ -129,13 +129,6 @@ export async function performAdminResetPassword(
     return { error: "Rate limit exceeded", status: 429 };
   }
 
-  // Check admin/owner role
-  const isAdmin = params.admin_roles.some(
-    (r) => r === "owner" || r === "admin" || r === "school_admin" || r === "college_admin" || r === "university_admin",
-  );
-  if (!isAdmin) {
-    return { error: "Forbidden: admin role required", status: 403 };
-  }
 
   if (!params.target_user_id || !params.new_password) {
     return { error: "user_id and new_password are required", status: 400 };
@@ -146,16 +139,39 @@ export async function performAdminResetPassword(
     return { error: "Invalid password", status: 400 };
   }
 
-  const database = db(env);
-
-  // Verify target user exists
-  const users = await database.query<{ id: string }>(
-    `users?id=eq.${encodeURIComponent(params.target_user_id)}&select=id`,
-  );
-  if (!users.length) {
-    return { error: "Target user not found", status: 404 };
+  if (!params.admin_org_id) {
+    return { error: "admin_org_id is required", status: 400 };
   }
-
+  const database = db(env);
+  // Authorize from SSO's own memberships and roles, never caller-supplied roles. Every
+  // denial is the same 403, so a caller cannot probe whether a user exists.
+  const memberships = await database.query<{ user_id: string; org_id: string; status: string; membership_roles?: { roles?: { name: string } | null }[] }>(
+    `memberships?user_id=in.(${encodeURIComponent(params.admin_user_id)},${encodeURIComponent(params.target_user_id)})&select=user_id,org_id,status,membership_roles(roles(name))`,
+  );
+  const activeOrgRoles = (userId: string) => memberships
+    .filter((m) => m.user_id === userId && m.org_id === params.admin_org_id && m.status === "active")
+    .flatMap((m) => (m.membership_roles ?? []).flatMap((entry) => (entry.roles?.name ? [entry.roles.name] : [])));
+  const holdsAny = (roles: string[], names: readonly string[]) => roles.some((role) => names.includes(role));
+  const adminRoles = activeOrgRoles(params.admin_user_id);
+  const targetRoles = activeOrgRoles(params.target_user_id);
+  const target = memberships.filter((m) => m.user_id === params.target_user_id);
+  if (!holdsAny(adminRoles, ADMIN_ROLE_NAMES)) {
+    return { error: "Forbidden: admin role required", status: 403 };
+  }
+  if (!target.some((m) => m.org_id === params.admin_org_id && m.status === "active")) {
+    return { error: "Forbidden: user is not in your organization", status: 403 };
+  }
+  // The password is global: an org admin may only reset users who belong to that org
+  // alone, including inactive or suspended memberships elsewhere that could be resumed.
+  if (target.some((m) => m.org_id !== params.admin_org_id)) {
+    return { error: "Forbidden: user also belongs to another organization", status: 403 };
+  }
+  if (holdsAny(targetRoles, PLATFORM_ROLE_NAMES)) {
+    return { error: "Forbidden: platform staff passwords cannot be reset here", status: 403 };
+  }
+  if (holdsAny(targetRoles, ADMIN_ROLE_NAMES) && !adminRoles.includes("owner")) {
+    return { error: "Forbidden: only the owner can reset an administrator's password", status: 403 };
+  }
   // Hash and update password
   const newHash = await hashPassword(params.new_password);
   await database.update(

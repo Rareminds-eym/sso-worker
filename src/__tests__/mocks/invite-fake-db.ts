@@ -144,6 +144,8 @@ export class FakeInviteDb implements DbClient {
         throw new Error(`Unexpected mutate on ${table}`);
     }
 
+    async remove(_table: string, _filter: Record<string, string>): Promise<void> { throw new Error("Unexpected remove"); }
+
     async update(table: string, filter: Record<string, string>, body: Record<string, unknown>): Promise<void> {
         this.updateCalls.push({ table, filter: { ...filter }, body: { ...body } });
         if (table === "users") throw new Error("users write via update()");

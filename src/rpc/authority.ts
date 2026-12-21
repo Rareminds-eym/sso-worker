@@ -5,7 +5,7 @@ import { exportPemAsJwk, getPublicJWK, signAccessToken, verifyAccessToken } from
 import { endpointRateLimit } from "../lib/rate-limit";
 import { resolveEffectiveRoles } from "../lib/roles";
 import { normalizeMetadata } from './public-identity-metadata';
-import { rotateRefreshToken, type RotationOutcome } from "../lib/session-rotation";
+import { readIssuedSession, rotateRefreshToken, type IssuedReads, type RotationOutcome } from "../lib/session-rotation";
 import { performLogin } from "../routes/login";
 import { performOAuthLogin } from "../routes/oauth";
 import { performSignup } from "../routes/signup";
@@ -314,8 +314,9 @@ async function rotateSession(
     try {
         const limited = await checkCredentialRateLimit(env, input.refreshToken, "refresh", 30, dependencies);
         if (limited) return { ...limited, correlationId: input.correlationId };
-        const outcome = await dependencies.rotate(env, ctx, input.refreshToken, { ip: null, ua: null });
-        return adaptRotation(input, outcome, env, database, dependencies);
+        const outcome = await dependencies.rotate(env, ctx, input.refreshToken, { ip: null, ua: null }, { readIssuedSession: true });
+        // Await inside the try so a failed session load becomes a transient outcome, not a rejection.
+        return await adaptRotation(input, outcome, env, database, dependencies);
     } catch (error) {
         return transient(input, error);
     }
@@ -337,6 +338,7 @@ async function adaptRotation(
                 outcome.accessToken,
                 outcome.refreshToken,
                 dependencies,
+                outcome.issued,
             );
             return { kind: outcome.kind, correlationId: input.correlationId, session };
         }
@@ -362,13 +364,21 @@ async function loadSession(
     accessToken: string,
     refreshToken: string,
     dependencies: AuthorityDependencies,
+    issued?: IssuedReads,
 ): Promise<RpcSession> {
     const refreshHash = await dependencies.hash(refreshToken);
-    const session = await database.queryOne<AuthoritySessionRow>(
-        `sessions?refresh_token_hash=eq.${encodeURIComponent(refreshHash)}&revoked=eq.false&select=id,user_id,org_id,expires_at,revoked`,
-    );
+    // A rotation already read the issued session (after its commit) and the identity rows;
+    // reuse them only for the exact token and identity they were read for.
+    let session: AuthoritySessionRow | null;
+    if (issued?.session && issued.session.refreshHash === refreshHash) {
+        const read = await issued.session.read;
+        if (read.status === "rejected") throw read.reason;
+        session = read.value;
+    } else {
+        session = await readIssuedSession(database, refreshHash);
+    }
     if (!session || session.revoked) throw new Error("Issued session is not authoritative");
-    const identity = await loadIdentity(database, session.user_id, session.org_id);
+    const identity = await loadIdentity(database, session.user_id, session.org_id, issued);
     const remainingLifetimeSeconds = Math.ceil((Date.parse(session.expires_at) - dependencies.now()) / 1000);
     if (!Number.isFinite(remainingLifetimeSeconds) || remainingLifetimeSeconds <= 0) {
         throw new Error("Issued session has no remaining lifetime");
@@ -379,8 +389,11 @@ async function loadSession(
     return { accessToken, refreshToken, remainingLifetimeSeconds, identity };
 }
 
-async function loadIdentity(database: DbClient, userId: string, orgId: string | null): Promise<RpcIdentity> {
-    const user = await database.queryOne<{
+async function loadIdentity(database: DbClient, userId: string, orgId: string | null, issued?: IssuedReads): Promise<RpcIdentity> {
+    // The minting reads (same user row columns and the same claims call) when they were made
+    // for exactly this user and organization; otherwise read them here, as before.
+    const reuse = issued !== undefined && issued.userId === userId && issued.orgId === orgId;
+    const user = reuse ? issued.user : await database.queryOne<{
         id: string;
         email: string;
         is_email_verified: boolean;
@@ -389,16 +402,14 @@ async function loadIdentity(database: DbClient, userId: string, orgId: string | 
     if (!user || !user.email) throw new Error("Session identity is absent");
 
     const claims = orgId
-        ? await database.rpc<JwtClaims>("get_jwt_claims", { p_user_id: userId, p_org_id: orgId })
+        ? (reuse ? issued.claims : await database.rpc<JwtClaims>("get_jwt_claims", { p_user_id: userId, p_org_id: orgId }))
         : { roles: [], products: [], membership_status: "active" as const };
     if (!isStringArray(claims.roles) || !isStringArray(claims.products)) throw new Error("Invalid identity claims");
 
-    const roles = resolveEffectiveRoles({
-        claims,
-        userMetadata: user.user_metadata,
-        fallbackRole: "learner",
-    });
+    const roles = resolveEffectiveRoles({ claims });
 
+    // Wire identity omits permissions (see toWireIdentity): published
+    // auth-client builds reject unknown identity keys.
     return {
         subject: user.id,
         email: user.email,

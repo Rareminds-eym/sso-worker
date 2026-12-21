@@ -1,4 +1,16 @@
-import type { JsonValue } from './contracts';
+import type { JsonValue, RpcIdentity } from './contracts';
+
+/**
+ * Browser wire identity DTO: omit `permissions`.
+ * Published auth-client builds strict-decode the identity key set and reject
+ * unknown keys, so permissions must never appear on the wire identity.
+ * They remain available server-side via JWT claims and internal resolution.
+ */
+export function toWireIdentity(identity: RpcIdentity): RpcIdentity {
+    const { permissions: _omittedPermissions, ...wireIdentity } = identity;
+    void _omittedPermissions;
+    return wireIdentity;
+}
 
 /** Sanitize browser DTO metadata only; stored metadata and signed claims stay authoritative. */
 export function normalizeMetadata(value: Record<string, unknown> | undefined): Readonly<Record<string, JsonValue>> | undefined {

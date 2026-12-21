@@ -4,15 +4,13 @@ import { AuthoringForbidden, authorizeSubscriptionAdministrator, createPlanAutho
 import { loadBrdCatalog } from './brd-catalog';
 import { loadCatalogOwnerInputs, resolveCatalogOwnerContract, type SavedCatalogProfile } from './catalog-owner-inputs';
 import { installCanonicalCatalog, prepareCatalogInstallation, type CatalogContractOwner, type CatalogProfileProposal } from './catalog-rollout';
-import { commitCatalogAvailability, commitCatalogTransition, prepareCatalogAvailability, prepareCatalogTransition, prepareHybridIdentityTransition,
+import { commitCatalogAvailability, commitCatalogTransition, prepareCatalogAvailability, prepareCatalogTransition,
   type CatalogTransitionSnapshot } from './catalog-transition';
 import { validateCreditAuthoringContext } from './credit-authoring-context';
-import { validatePlanAuthoringSnapshot } from './authoring-context';
-import { buildHybridCatalogOffer, loadHybridOffer, validateHybridIdentities } from './hybrid-offer';
-import { createPlanPublicationProjection } from './publication-projection';
 import { validatePlanRevisionBundle } from './revision-bundle';
 import { readVerifiedPlanPublication } from './publication';
 import { CatalogValidationError, array, invalid, record, text, uuid } from './validation';
+import { subscriptionStateFromColumns } from './lifecycle';
 
 /** PostgREST page size; the local and remote owners cap responses at 1000 rows. */
 const PAGE_SIZE = 1000;
@@ -47,7 +45,7 @@ export function installSubscriptionCatalog(env: Env, accessToken: unknown, produ
   return outcome(async () => {
     const actor = await authorizeSubscriptionAdministrator(env, accessToken);
     const product = uuid(productId, 'installation.productId');
-    const request = record(value, 'installation.request', ['schemaVersion', 'operationId', 'hybridPlanId', 'approvalReference', 'profiles']);
+    const request = record(value, 'installation.request', ['schemaVersion', 'operationId', 'approvalReference', 'profiles']);
     const catalog = loadBrdCatalog(), inputs = loadCatalogOwnerInputs(), database = db(env);
     // `state` is the reviewed preparation label; it grants nothing and is not forwarded.
     const saved = array(request.profiles, 'installation.profiles').map(profile => {
@@ -94,15 +92,15 @@ export function installSubscriptionCatalog(env: Env, accessToken: unknown, produ
           entity_config: trusted.configuration, display_order: index, is_active: false as const } };
     });
     const command = prepareCatalogInstallation({ schemaVersion: 1, operationId: request.operationId, productId: product,
-      hybridPlanId: request.hybridPlanId, approvalReference: request.approvalReference, entries }, catalog, proposals, owner,
-      { productId: product, hybridPlanId: uuid(request.hybridPlanId, 'installation.hybridPlanId'), plans,
+      approvalReference: request.approvalReference, entries }, catalog, proposals, owner,
+      { productId: product, plans,
         purchasedPlanIds: new Set(purchased.map(row => row.plan_id)), publishedPlanIds: new Set(published.map(row => row.plan_id)) }, actor);
     return { kind: 'installed' as const, receipt: await installCanonicalCatalog(database, command) };
   });
 }
 
-async function transitionSnapshot(database: Database, product: string, hybridPlanId: string, planIds: readonly string[]): Promise<CatalogTransitionSnapshot> {
-  const ids = [...new Set([...planIds, hybridPlanId])];
+async function transitionSnapshot(database: Database, product: string, planIds: readonly string[]): Promise<CatalogTransitionSnapshot> {
+  const ids = [...new Set(planIds)];
   const plans = (await database.query<{ id: string; plan_code: string; is_active: boolean }>(
     `plans?select=id,plan_code,is_active&product_id=eq.${product}&id=in.(${ids.join(',')})&limit=${PAGE_SIZE}`, undefined, 'json-array'))
     .map(row => ({ id: row.id, code: row.plan_code, active: row.is_active }));
@@ -110,14 +108,14 @@ async function transitionSnapshot(database: Database, product: string, hybridPla
     `subscription_plan_publications?select=plan_id,revision_id&plan_id=in.(${ids.join(',')})&limit=${PAGE_SIZE}`, undefined, 'json-array'))
     .map(row => ({ planId: row.plan_id, revisionId: row.revision_id, productId: product }));
   // Mirrors the owner SQL purchase snapshot field-for-field; the database repeats the comparison under locks.
-  const columns = 'id,plan_id,plan_code,plan_type,plan_amount,billing_cycle,features,subscription_start_date,subscription_end_date,plan_revision_id,lifecycle_state,lifecycle_policy,metadata';
+  const columns = 'id,user_id,organization_id,is_organization_subscription,product_id,status,auto_renew,cancelled_at,lifecycle_version,trial_ends_at,payment_failed_at,scheduled_change,downgraded_at,validity,plan_id,plan_code,plan_type,plan_amount,billing_cycle,features,subscription_start_date,subscription_end_date,plan_revision_id,lifecycle_policy,metadata';
   const subscriptions = (await pages<Record<string, unknown>>(database, after => `subscriptions?select=${columns}&product_id=eq.${product}`
     + `&plan_id=in.(${ids.join(',')})&order=id.asc&limit=${PAGE_SIZE}` + (after ? `&id=gt.${after}` : '')))
     .map(row => ({ id: String(row.id), planId: String(row.plan_id), purchasedTerms: { planCode: row.plan_code, planType: row.plan_type,
       amount: row.plan_amount, billingCycle: row.billing_cycle, features: row.features, startsAt: row.subscription_start_date,
-      endsAt: row.subscription_end_date, revisionId: row.plan_revision_id, lifecycleState: row.lifecycle_state,
+      endsAt: row.subscription_end_date, revisionId: row.plan_revision_id, lifecycleState: row.lifecycle_version === null || row.lifecycle_version === undefined ? null : subscriptionStateFromColumns(row, row.lifecycle_policy),
       lifecyclePolicy: row.lifecycle_policy, metadata: row.metadata } }));
-  return { productId: product, hybridPlanId, plans, publications, subscriptions };
+  return { productId: product, plans, publications, subscriptions };
 }
 
 /** Activate exactly the listed inactive, owner-published revisions after independent projection proof. */
@@ -125,10 +123,10 @@ export function makeSubscriptionCatalogAvailable(env: Env, accessToken: unknown,
   return outcome(async () => {
     const actor = await authorizeSubscriptionAdministrator(env, accessToken);
     const product = uuid(productId, 'availability.productId'), database = db(env);
-    const request = record(value, 'availability.request', ['schemaVersion', 'operationId', 'hybridPlanId', 'approvalReference', 'entries']);
+    const request = record(value, 'availability.request', ['schemaVersion', 'operationId', 'approvalReference', 'entries']);
     const entries = array(request.entries, 'availability.entries').map(item => record(item, 'availability.entry', ['planId', 'revisionId', 'expectedActive']));
     const now = Date.now();
-    const snapshot = await transitionSnapshot(database, product, uuid(request.hybridPlanId, 'availability.hybridPlanId'), entries.map(entry => uuid(entry.planId, 'availability.planId')));
+    const snapshot = await transitionSnapshot(database, product, entries.map(entry => uuid(entry.planId, 'availability.planId')));
     const command = await prepareCatalogAvailability({ ...request, productId: product, effectiveAt: now }, snapshot, actor,
       (planId, revisionId) => readVerifiedPlanPublication(env, planId, revisionId, product, featureDefinitions), now);
     return { kind: 'available' as const, receipt: await commitCatalogAvailability(database, command) };
@@ -140,67 +138,15 @@ export function retireLegacySubscriptionCatalog(env: Env, accessToken: unknown, 
   return outcome(async () => {
     const actor = await authorizeSubscriptionAdministrator(env, accessToken);
     const product = uuid(productId, 'transition.productId'), database = db(env);
-    const request = record(value, 'transition.request', ['schemaVersion', 'operationId', 'hybridPlanId', 'approvalReference', 'replacements']);
+    const request = record(value, 'transition.request', ['schemaVersion', 'operationId', 'approvalReference', 'replacements']);
     const replacements = array(request.replacements, 'transition.replacements').map(item => record(item, 'transition.replacement', ['legacyPlanId', 'planId', 'revisionId']));
-    const hybridPlanId = uuid(request.hybridPlanId, 'transition.hybridPlanId');
-    const snapshot = await transitionSnapshot(database, product, hybridPlanId,
+    const snapshot = await transitionSnapshot(database, product,
       replacements.flatMap(row => [uuid(row.legacyPlanId, 'transition.legacyPlanId'), uuid(row.planId, 'transition.planId')]));
     const now = Date.now();
     const { command } = prepareCatalogTransition({ schemaVersion: 1, operationId: request.operationId, productId: product, actorId: actor,
-      approvalReference: request.approvalReference, effectiveAt: now, hybridPlanId, expectedPlans: snapshot.plans,
+      approvalReference: request.approvalReference, effectiveAt: now, expectedPlans: snapshot.plans,
       replacements: request.replacements, retainedSubscriptions: snapshot.subscriptions,
       preservation: 'retain_original_purchases_and_history' }, snapshot, now);
     return { kind: 'retired' as const, receipt: await commitCatalogTransition(database, command) };
-  });
-}
-
-/**
- * Adopt the retained Hybrid plan as a sales-led catalog offer (owner decision 1a): one atomic owner RPC sets the
- * opaque canonical code and the owner subscription configuration. The request carries reviewed identities only;
- * every term comes from owner configuration and is compiled with the production validators before any write.
- */
-export function adoptHybridCatalogOffer(env: Env, accessToken: unknown, productId: unknown, value: unknown, featureDefinitions: unknown) {
-  return outcome(async () => {
-    const actor = await authorizeSubscriptionAdministrator(env, accessToken);
-    const product = uuid(productId, 'hybridAdoption.productId'), database = db(env);
-    const request = record(value, 'hybridAdoption.request', ['schemaVersion', 'operationId', 'identityOperationId', 'hybridPlanId', 'approvalReference', 'identities']);
-    if (request.schemaVersion !== 1) invalid('hybridAdoption.schemaVersion', 'unsupported schema version');
-    const operationId = uuid(request.operationId, 'hybridAdoption.operationId'), identityOperationId = uuid(request.identityOperationId, 'hybridAdoption.identityOperationId');
-    if (operationId === identityOperationId) invalid('hybridAdoption.identityOperationId', 'distinct operation identities required');
-    const hybridPlanId = uuid(request.hybridPlanId, 'hybridAdoption.hybridPlanId');
-    const approvalReference = text(request.approvalReference, 'hybridAdoption.approvalReference');
-    const identities = validateHybridIdentities(request.identities);
-    const inputs = loadCatalogOwnerInputs(), offer = loadHybridOffer(inputs);
-    const rows = await database.query<{ id: string; plan_code: string; product_id: string; is_active: boolean; applicable_entities: unknown; entity_config: unknown }>(
-      `plans?select=id,plan_code,product_id,is_active,applicable_entities,entity_config&id=eq.${hybridPlanId}&limit=2`, undefined, 'json-array');
-    if (rows.length !== 1 || rows[0].product_id !== product || rows[0].is_active !== true) invalid('hybridAdoption.plan', 'retained active Hybrid required');
-    const current = record(rows[0].entity_config, 'hybridAdoption.currentConfiguration', rows[0].entity_config && typeof rows[0].entity_config === 'object' ? Object.keys(rows[0].entity_config) : []);
-    if (Object.keys(current).some(key => key.startsWith('subscription_'))) invalid('hybridAdoption.currentConfiguration', 'Hybrid already carries owner subscription configuration');
-    const entities = array(rows[0].applicable_entities, 'hybridAdoption.audiences').map(item => text(item, 'hybridAdoption.audience'));
-    if (JSON.stringify([...entities].sort()) !== JSON.stringify([...offer.audiences].sort())) invalid('hybridAdoption.audiences', 'approved Hybrid audiences differ from the retained plan');
-    // Hybrid has never been staged, so its first catalog revision is 1; staging re-checks the next number.
-    const { configuration, bundle } = buildHybridCatalogOffer(offer, inputs, hybridPlanId, product, identities, 1);
-    const snapshot = validatePlanAuthoringSnapshot({ id: hybridPlanId, plan_code: identities.targetCode, product_id: product, applicable_entities: entities, entity_config: configuration }, hybridPlanId);
-    const context = validateCreditAuthoringContext(snapshot.context, snapshot.configuration);
-    const definitions = array(featureDefinitions, 'hybridAdoption.features').map(item => record(item, 'hybridAdoption.feature', ['id', 'key', 'type', 'options']));
-    const registry = createPlanAuthoringRegistry(context, product, definitions.map(({ id: _, ...terms }) => terms));
-    createPlanPublicationProjection(validatePlanRevisionBundle(bundle, registry), context, snapshot.configuration, registry,
-      definitions.map(feature => ({ id: uuid(feature.id, 'hybridAdoption.feature.id'), key: String(feature.key),
-        type: registry.catalog.featureTypes.get(String(feature.key)) ?? invalid('hybridAdoption.feature.type', 'unregistered owner type') })));
-    const now = Date.now();
-    const transition = await transitionSnapshot(database, product, hybridPlanId, []);
-    const identity = prepareHybridIdentityTransition({ schemaVersion: 1, operationId: identityOperationId, productId: product, actorId: actor, approvalReference,
-      effectiveAt: now, hybridPlanId, expectedCode: rows[0].plan_code, targetCode: identities.targetCode,
-      retainedSubscriptions: transition.subscriptions.filter(row => row.planId === hybridPlanId), preservation: 'retain_original_purchases_and_history' }, transition, now);
-    const raw = record(await database.rpc('adopt_subscription_hybrid_catalog_offer', { p_command: { schemaVersion: 1, operationId, productId: product, actorId: actor,
-      approvalReference, hybridPlanId, identity: identity.command, expectedConfiguration: current, configuration } }),
-    'hybridAdoption.receipt', ['operationId', 'identity', 'plan', 'configurationKeys']);
-    const plan = record(raw.plan, 'hybridAdoption.receipt.plan', ['id', 'code', 'productId']);
-    const identityReceipt = record(raw.identity, 'hybridAdoption.receipt.identity', ['operationId', 'command', 'plan', 'preservedSubscriptionIds']);
-    if (raw.operationId !== operationId || identityReceipt.operationId !== identityOperationId || plan.id !== hybridPlanId
-      || plan.code !== identities.targetCode || plan.productId !== product
-      || JSON.stringify(raw.configurationKeys) !== JSON.stringify(Object.keys(configuration).sort())) invalid('hybridAdoption.receipt', 'owner acknowledgement differs');
-    return { kind: 'adopted' as const, receipt: { operationId, plan: { id: hybridPlanId, code: identities.targetCode, productId: product },
-      preservedSubscriptionIds: identity.preservedSubscriptionIds, configurationKeys: Object.keys(configuration).sort() } };
   });
 }

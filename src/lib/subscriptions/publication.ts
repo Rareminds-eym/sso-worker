@@ -178,6 +178,30 @@ export async function publishPlanRevision(env: Env, token: unknown, planId: unkn
       || receipt.previousRevisionId !== previous || receipt.publishedBy !== result.actor) {
       throw new CatalogPersistenceError('Publication receipt differs from the authorized transition');
     }
+    // Phase D: materialize this revision's operationRoles into
+    // plan_role_permissions — the enforcement source read by credit-execution.
+    // The revision is already published via RPC above; if this write fails the
+    // error surfaces (no silent success) and re-running the backfill migration
+    // repairs the rows idempotently. Reactivate implication is materialized
+    // here exactly as the backfill does.
+    const execution = result.snapshot.configuration.subscription_execution
+      ? record(result.snapshot.configuration.subscription_execution, 'publication.execution', ['schemaVersion', 'operationRoles', 'recipientRoles', 'consumptionTariffs'])
+      : null;
+    if (execution) {
+    const configured = record(execution.operationRoles, 'publication.operationRoles',
+      execution.operationRoles && typeof execution.operationRoles === 'object' ? Object.keys(execution.operationRoles) : []);
+    const effectiveRoles: Record<string, unknown> = { ...configured };
+    if (!effectiveRoles.reactivate && Array.isArray(effectiveRoles.cancel)) effectiveRoles.reactivate = effectiveRoles.cancel;
+    const roleRows = await db(env).query<{ id: string; name: string }>('roles?select=id,name&order=name.asc');
+    const roleIdByName = new Map(roleRows.map((row) => [row.name, row.id]));
+    const permissionRows = Object.entries(effectiveRoles).flatMap(([operation, roles]) =>
+      array(roles, 'publication.operationRoles.operation').map((roleName) => {
+        const roleId = roleIdByName.get(String(roleName));
+        if (!roleId) throw new CatalogPersistenceError(`Unknown role in operationRoles: ${String(roleName)}`);
+        return { plan_id: receipt.planId, revision_id: receipt.revisionId, permission_key: `subscription.${operation}`, role_id: roleId };
+      }));
+    await db(env).bulkInsert('plan_role_permissions', permissionRows);
+    }
     return { kind: 'published' as const, receipt };
   } catch (error) {
     if (error instanceof AuthoringForbidden) return { kind: 'forbidden' as const };

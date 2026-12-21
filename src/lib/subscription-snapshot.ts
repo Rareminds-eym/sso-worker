@@ -2,11 +2,20 @@ import type { Env } from "../types";
 import type { LteSubscriptionSnapshot } from "../types/sso-code";
 import { db } from "./db";
 import { readSubscriptionLifecycle } from './subscriptions/lifecycle-persistence';
+import { subscriptionStateFromColumns } from './subscriptions/lifecycle';
 
 interface SubscriptionRow {
   is_organization_subscription: boolean;
   plan_revision_id: string | null;
   lifecycle_state: Record<string, unknown> | null;
+  lifecycle_version: number | null;
+  trial_ends_at: string | null;
+  payment_failed_at: string | null;
+  scheduled_change: unknown;
+  downgraded_at: string | null;
+  validity: string | null;
+  auto_renew: boolean | null;
+  cancelled_at: string | null;
   lifecycle_policy: Record<string, unknown> | null;
   lifecycle_activated_at: string | null;
   id: string;
@@ -107,7 +116,7 @@ export async function getLteSubscriptionSnapshot(
   const revisionId = selectedSubscription.plan_revision_id;
   if (revisionId !== null && revisionId !== undefined) {
     const subscription = selectedSubscription;
-    if (!subscription.product_id || !subscription.lifecycle_state || !subscription.lifecycle_policy || !subscription.lifecycle_activated_at) {
+    if (!subscription.product_id || subscription.lifecycle_version === null || subscription.lifecycle_version === undefined || !subscription.lifecycle_policy || !subscription.lifecycle_activated_at) {
       throw new Error('Incomplete subscription revision snapshot');
     }
     if (subscription.is_organization_subscription && !subscription.organization_id) throw new Error('Subscription snapshot organization missing');
@@ -116,10 +125,10 @@ export async function getLteSubscriptionSnapshot(
       : { kind: 'user' as const, id: subscription.user_id };
     const current = await readSubscriptionLifecycle(database, subscription.id, subscription.product_id, owner);
     if (current.state.revisionId !== revisionId || current.state.planId !== subscription.plan_id
-      || current.state.status !== subscription.status || current.state.version !== subscription.lifecycle_state.version) {
+      || current.state.status !== subscription.status || current.state.version !== subscription.lifecycle_version) {
       throw new Error('Subscription snapshot revision differs');
     }
-    revisionBinding = { plan_revision_id: revisionId, lifecycle_state: subscription.lifecycle_state,
+    revisionBinding = { plan_revision_id: revisionId, lifecycle_state: subscriptionStateFromColumns(subscription as unknown as Record<string, unknown>, subscription.lifecycle_policy),
       lifecycle_policy: subscription.lifecycle_policy, lifecycle_activated_at: subscription.lifecycle_activated_at };
   }
 

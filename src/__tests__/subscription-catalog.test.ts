@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  CatalogValidationError, createPlanIdentity, selectEntryPlan, validatePlanIdentity, validatePlanRevision,
+  CatalogValidationError, validatePlanIdentity, validatePlanRevision,
   type CatalogRegistry, type EntryPlanCandidate,
 } from '../lib/subscriptions';
 
@@ -57,28 +57,6 @@ describe('registered enum grants', () => {
     expect(() => validatePlanRevision({ ...revision(), schemaVersion: 1 }, configured())).toThrow('schema 2');
     expect(() => validatePlanRevision(revision({ ...grant, limit: { kind: 'finite', value: 1 } }), configured())).toThrow('numeric limit');
     expect(() => validatePlanRevision(revision({ key: 'course_lte_access', type: 'boolean', enabled: true, value: 'option_a' }), configured())).toThrow('only enum');
-  });
-});
-
-describe('opaque plan identity', () => {
-  it('generates independent generic identities in the existing UUID model', () => {
-    const first = createPlanIdentity(productId), second = createPlanIdentity(productId);
-    expect(first).toEqual(validatePlanIdentity(first));
-    expect(first.code).toMatch(/^pln_[0-9a-f]{32}$/);
-    expect(first.productId).toBe(productId);
-    expect(first.id).not.toBe(second.id);
-    expect(first.code).not.toBe(second.code);
-    expect(Object.isFrozen(first)).toBe(true);
-  });
-
-  it.each(['hybrid', 'basic', 'school_starter', 'pln_123', code.toUpperCase(), ` ${code}`])('rejects non-generic authoring code %s', input => {
-    expect(() => validatePlanIdentity({ id: planId, code: input, productId })).toThrow(CatalogValidationError);
-  });
-
-  it('rejects malformed identity and unexpected authoring fields', () => {
-    expect(() => createPlanIdentity('not-a-product')).toThrow('plan.productId');
-    expect(() => validatePlanIdentity({ id: planId, code, productId, tier: 'premium' })).toThrow('unsupported field');
-    expect(() => validatePlanIdentity(null)).toThrow('plain object');
   });
 });
 
@@ -209,24 +187,3 @@ describe('revision validation', () => {
   });
 });
 
-describe('configured entry-plan selection', () => {
-  const binding = { productId, audience: 'learner', planId };
-  const candidate: EntryPlanCandidate = { id: planId, productId, audiences: ['learner'], isActive: true, publishedRevisionId: revisionId };
-
-  it('selects the exact configured published reference without a display name or semantic code', () => {
-    expect(selectEntryPlan(productId, 'learner', [binding], [candidate])).toEqual({ planId, revisionId });
-  });
-
-  it('rejects missing, duplicate or dangling configuration instead of guessing', () => {
-    expect(() => selectEntryPlan(productId, 'learner', [], [candidate])).toThrow('exactly one');
-    expect(() => selectEntryPlan(productId, 'learner', [binding, binding], [candidate])).toThrow('exactly one');
-    expect(() => selectEntryPlan(productId, 'learner', [binding], [])).toThrow('resolve exactly once');
-    expect(() => selectEntryPlan(productId, 'learner', [binding], [candidate, candidate])).toThrow('resolve exactly once');
-  });
-
-  it.each([
-    { isActive: false }, { productId: revisionId }, { audiences: ['college'] }, { publishedRevisionId: '' },
-  ])('rejects ineligible or unpublished candidates %j', patch => {
-    expect(() => selectEntryPlan(productId, 'learner', [binding], [{ ...candidate, ...patch }])).toThrow(CatalogValidationError);
-  });
-});

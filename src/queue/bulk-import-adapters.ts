@@ -11,7 +11,7 @@ export type { LearnerData } from '../lib/learner-profile';
  */
 
 import type { CSVRow } from "../lib/csv-parser";
-import { buildFacultyInvitationEmail, buildLearnerInvitationEmail } from "../lib/email-templates";
+import { buildFacultyInvitationEmail, buildLearnerInvitationEmail, buildTeacherInvitationEmail } from "../lib/email-templates";
 import { splitName } from "../lib/learner-helpers";
 import { createBatchHandler, createCsvParseHandler, type BulkImportAdapter, type BulkItem } from "./bulk-import-handlers";
 
@@ -350,13 +350,256 @@ export const facultyBulkImport: BulkImportAdapter<FacultyData> = {
 	},
 };
 
+// ─── School teacher ────────────────────────────────────────────────
+// Rules mirror the School Admin manual Teacher Onboarding form and the
+// SkillPassport bulk-import preview (src/features/school-admin/lib/teacherCsv.ts).
+// They are re-checked here because the worker never trusts client validation.
+
+export const TEACHER_ROLES = ["subject_teacher", "class_teacher", "it_admin", "principal", "school_admin"] as const;
+export type TeacherRole = (typeof TEACHER_ROLES)[number];
+const TEACHER_PROFICIENCIES = ["beginner", "intermediate", "advanced", "expert"] as const;
+const TEACHER_GENDERS = ["male", "female", "other", "prefer_not_to_say"] as const;
+const MAX_TEACHER_EXPERIENCE = 50;
+
+export interface TeacherSubject {
+	name: string;
+	proficiency: (typeof TEACHER_PROFICIENCIES)[number];
+	years_experience: number;
+}
+
+export interface TeacherData {
+	email: string;
+	first_name: string;
+	last_name: string;
+	phone: string;
+	designation: string;
+	department: string;
+	qualification: string;
+	specialization?: string;
+	experience_years: number;
+	employee_id?: string;
+	gender?: string;
+	address?: string;
+	city?: string;
+	state?: string;
+	country?: string;
+	pincode?: string;
+	dob: string;
+	role: TeacherRole;
+	subject_expertise: TeacherSubject[];
+}
+
+/** Wire items inside create-teacher-batch messages. */
+export interface TeacherBatchItem extends BulkItem {
+	teacher_data: TeacherData;
+}
+
+/** "Subject Teacher" -> "subject_teacher". */
+function toEnumValue(value: string): string {
+	return value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+/** "Mathematics:advanced:5; Physics" -> subjects (defaults: intermediate, 0 years). */
+export function parseTeacherSubjects(raw: string): { subjects: TeacherSubject[]; errors: string[] } {
+	const subjects: TeacherSubject[] = [];
+	const errors: string[] = [];
+	for (const part of raw.split(/[;\n]/).map((p) => p.trim()).filter(Boolean)) {
+		const [name = "", levelRaw = "", yearsRaw = ""] = part.split(":").map((p) => p.trim());
+		const level = (levelRaw || "intermediate").toLowerCase();
+		const years = yearsRaw === "" ? 0 : Number(yearsRaw);
+		if (!name) errors.push(`Subject "${part}" has no name`);
+		else if (!(TEACHER_PROFICIENCIES as readonly string[]).includes(level)) errors.push(`Subject "${name}": invalid level`);
+		else if (!Number.isInteger(years) || years < 0 || years > MAX_TEACHER_EXPERIENCE) errors.push(`Subject "${name}": invalid years`);
+		else if (subjects.some((s) => s.name.toLowerCase() === name.toLowerCase())) errors.push(`Subject "${name}" is listed twice`);
+		else subjects.push({ name: name.slice(0, 100), proficiency: level as TeacherSubject["proficiency"], years_experience: years });
+	}
+	return { subjects, errors };
+}
+
+function ageOn(isoDate: string, today: Date): number {
+	const [y, m, d] = isoDate.split("-").map(Number);
+	let age = today.getUTCFullYear() - y;
+	if (today.getUTCMonth() + 1 < m || (today.getUTCMonth() + 1 === m && today.getUTCDate() < d)) age -= 1;
+	return age;
+}
+
+const TEACHER_TEXT_LIMITS: Array<[string, string, number]> = [
+	["firstname", "First name", 100], ["lastname", "Last name", 100], ["email", "Email", 255], ["phone", "Phone", 20],
+	["designation", "Designation", 100], ["department", "Department", 100], ["qualification", "Qualification", 255],
+	["specialization", "Specialization", 100], ["employeeid", "Employee ID", 50], ["city", "City", 100],
+	["state", "State", 100], ["country", "Country", 100],
+];
+
+/** Normalized header aliases -> canonical normalized key. */
+function teacherValue(row: CSVRow, key: string): string {
+	const aliases: Record<string, string[]> = {
+		phone: ["phone", "phonenumber", "contactnumber", "mobile"],
+		experienceyears: ["experienceyears", "experience", "totalexperience", "totalexperienceyears"],
+		dateofbirth: ["dateofbirth", "dob"],
+		teacherrole: ["teacherrole", "role"],
+		subjects: ["subjects", "subjectexpertise"],
+	};
+	return pick(row, ...(aliases[key] ?? [key])) ?? "";
+}
+
+export function validateTeacherRow(row: CSVRow, rowNumber: number, today: Date = new Date()): { valid: boolean; error?: string } {
+	const v = (key: string) => teacherValue(row, key);
+	const errors: string[] = [];
+	const required: Array<[string, string]> = [
+		["firstname", "First name"], ["lastname", "Last name"], ["email", "Email"], ["phone", "Phone"],
+		["designation", "Designation"], ["department", "Department"], ["qualification", "Qualification"],
+		["experienceyears", "Experience years"], ["dateofbirth", "Date of birth"], ["subjects", "Subjects"],
+	];
+	for (const [key, label] of required) if (!v(key)) errors.push(`${label} is required`);
+
+	if (v("email") && !EMAIL_REGEX.test(v("email"))) errors.push("Email format is invalid");
+
+	const phone = v("phone");
+	if (phone) {
+		const digits = phone.replace(/\D/g, "").length;
+		if (digits < 10 || digits > 15 || !/^[+]?[\d\s\-()]{10,15}$/.test(phone)) errors.push("Phone must have 10-15 digits");
+	}
+
+	let age: number | null = null;
+	if (v("dateofbirth")) {
+		const iso = toISODate(v("dateofbirth"));
+		if (!iso) errors.push("Date of birth must be YYYY-MM-DD or DD-MM-YYYY");
+		else {
+			age = ageOn(iso, today);
+			if (iso >= today.toISOString().slice(0, 10)) errors.push("Date of birth must be in the past");
+			else if (age < 18) errors.push("Teacher must be at least 18 years old");
+			else if (age > 100) errors.push("Date of birth is not valid");
+		}
+	}
+
+	if (v("experienceyears")) {
+		const years = Number(v("experienceyears"));
+		if (!Number.isInteger(years) || years < 0 || years > MAX_TEACHER_EXPERIENCE) errors.push("Experience years must be a whole number 0-50");
+		else if (age !== null && age >= 18 && years > age - 18) errors.push("Experience years cannot exceed working age (age - 18)");
+	}
+
+	if (v("pincode") && !/^\d{5,6}$/.test(v("pincode"))) errors.push("Pincode must be 5-6 digits");
+	if (v("employeeid") && v("employeeid").length < 3) errors.push("Employee ID must be at least 3 characters");
+	if (v("gender") && !(TEACHER_GENDERS as readonly string[]).includes(toEnumValue(v("gender")))) errors.push("Gender is invalid");
+	if (v("teacherrole") && !(TEACHER_ROLES as readonly string[]).includes(toEnumValue(v("teacherrole")))) errors.push("Teacher role is invalid");
+
+	if (v("subjects")) {
+		const { subjects, errors: subjectErrors } = parseTeacherSubjects(v("subjects"));
+		errors.push(...subjectErrors);
+		if (subjects.length === 0 && subjectErrors.length === 0) errors.push("Subjects is required");
+	}
+
+	for (const [key, label, max] of TEACHER_TEXT_LIMITS) if (v(key).length > max) errors.push(`${label} must be at most ${max} characters`);
+
+	return errors.length ? { valid: false, error: `Row ${rowNumber}: ${errors.join("; ")}` } : { valid: true };
+}
+
+export function mapTeacherRow(row: CSVRow): TeacherData {
+	const v = (key: string) => teacherValue(row, key);
+	const optional = (key: string) => v(key) || undefined;
+	const gender = v("gender") ? toEnumValue(v("gender")) : "";
+	const role = v("teacherrole") ? toEnumValue(v("teacherrole")) : "subject_teacher";
+	return {
+		email: v("email").toLowerCase(),
+		first_name: v("firstname"),
+		last_name: v("lastname"),
+		phone: v("phone"),
+		designation: v("designation"),
+		department: v("department"),
+		qualification: v("qualification"),
+		specialization: optional("specialization"),
+		experience_years: Number(v("experienceyears")),
+		employee_id: optional("employeeid"),
+		gender: gender || undefined,
+		address: optional("address"),
+		city: optional("city"),
+		state: optional("state"),
+		country: optional("country"),
+		pincode: optional("pincode"),
+		dob: toISODate(v("dateofbirth")) ?? "",
+		role: (TEACHER_ROLES as readonly string[]).includes(role) ? (role as TeacherRole) : "subject_teacher",
+		subject_expertise: parseTeacherSubjects(v("subjects")).subjects,
+	};
+}
+
+export const teacherBulkImport: BulkImportAdapter<TeacherData> = {
+	itemDataKey: "teacher_data",
+	itemKey: "teachers",
+	parseMessageType: "parse-teacher-csv",
+	createMessageType: "create-teacher-batch",
+	jobIdPrefix: "teacher-batch-",
+	normalizeRow: normalizeCsvHeaders,
+	validateRow: (row, rowNumber) => validateTeacherRow(row, rowNumber),
+	mapRow: mapTeacherRow,
+	roleName: "school_educator",
+	buildUser(item) {
+		const data = (item as TeacherBatchItem).teacher_data;
+		return {
+			email: item.email,
+			password_hash: item.password_hash,
+			user_metadata: {
+				first_name: data.first_name,
+				last_name: data.last_name,
+				phone: data.phone,
+				employee_id: data.employee_id,
+				department: data.department,
+				designation: data.designation,
+				role: "school_educator",
+				teacher_role: data.role,
+			},
+			is_email_verified: true, // Bulk imports are trusted (created by the school admin)
+		};
+	},
+	buildSyncUserMetadata(data) {
+		return { first_name: data.first_name, last_name: data.last_name, role: "school_educator", phone: data.phone };
+	},
+	buildExtraSyncEvents(item, user, organizationId) {
+		const data = (item as TeacherBatchItem).teacher_data;
+		// No temp_password here: the password only travels in the invitation email.
+		return [
+			{
+				type: "teacher.created",
+				payload: {
+					user_id: user.id,
+					email: user.email,
+					school_id: organizationId,
+					first_name: data.first_name,
+					last_name: data.last_name,
+					phone: data.phone,
+					designation: data.designation,
+					department: data.department,
+					qualification: data.qualification,
+					specialization: data.specialization ?? null,
+					experience_years: data.experience_years,
+					employee_id: data.employee_id ?? null,
+					gender: data.gender ?? null,
+					address: data.address ?? null,
+					city: data.city ?? null,
+					state: data.state ?? null,
+					country: data.country ?? null,
+					pincode: data.pincode ?? null,
+					dob: data.dob || null,
+					role: data.role,
+					subject_expertise: data.subject_expertise,
+				},
+				timestamp: new Date().toISOString(),
+			},
+		];
+	},
+	buildEmail(item, user, loginUrl) {
+		const data = (item as TeacherBatchItem).teacher_data;
+		const name = [data.first_name, data.last_name].filter(Boolean).join(" ") || user.email;
+		return buildTeacherInvitationEmail(name, user.email, item.temp_password, loginUrl);
+	},
+};
+
 /** All create-* message types → their items array key (for the DLQ handler). */
 export const BULK_CREATE_MESSAGE_TYPES: Record<string, string> = Object.fromEntries(
-	[learnerBulkImport, facultyBulkImport].map((adapter) => [adapter.createMessageType, adapter.itemKey]),
+	[learnerBulkImport, facultyBulkImport, teacherBulkImport].map((adapter) => [adapter.createMessageType, adapter.itemKey]),
 );
 
 /** All parse-* message types handled by the bulk import pipeline. */
-export const BULK_PARSE_MESSAGE_TYPES: string[] = [learnerBulkImport, facultyBulkImport].map(
+export const BULK_PARSE_MESSAGE_TYPES: string[] = [learnerBulkImport, facultyBulkImport, teacherBulkImport].map(
 	(adapter) => adapter.parseMessageType,
 );
 
@@ -369,3 +612,5 @@ export const handleParseCsvQueue = createCsvParseHandler(learnerBulkImport);
 export const handleCreateLearnerBatch = createBatchHandler(learnerBulkImport);
 export const handleParseFacultyCsvQueue = createCsvParseHandler(facultyBulkImport);
 export const handleCreateFacultyBatch = createBatchHandler(facultyBulkImport);
+export const handleParseTeacherCsvQueue = createCsvParseHandler(teacherBulkImport);
+export const handleCreateTeacherBatch = createBatchHandler(teacherBulkImport);
