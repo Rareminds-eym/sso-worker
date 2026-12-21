@@ -1778,7 +1778,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
    */
   async adminResetPassword(params: {
     admin_user_id: string;
-    admin_roles: string[];
     admin_org_id?: string;
     target_user_id: string;
     new_password: string;
@@ -1791,7 +1790,6 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
       this.ctx,
       {
         admin_user_id: params.admin_user_id,
-        admin_roles: params.admin_roles,
         admin_org_id: params.admin_org_id,
         target_user_id: params.target_user_id,
         new_password: params.new_password,
