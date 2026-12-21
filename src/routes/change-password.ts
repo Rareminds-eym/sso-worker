@@ -4,7 +4,7 @@ import { hashPassword, hashToken, verifyPassword } from "../lib/hash";
 import { validatePassword } from "../lib/validate";
 import { audit } from "../lib/audit";
 import { endpointRateLimit } from "../lib/rate-limit";
-import { ADMIN_ROLE_NAMES } from "./permissions";
+import { ADMIN_ROLE_NAMES, PLATFORM_ROLE_NAMES } from "./permissions";
 
 /**
  * Pure business logic for changing password (extracted for RPC)
@@ -139,42 +139,39 @@ export async function performAdminResetPassword(
     return { error: "Invalid password", status: 400 };
   }
 
-  const database = db(env);
-
-  // Verify target user exists
-  const users = await database.query<{ id: string }>(
-    `users?id=eq.${encodeURIComponent(params.target_user_id)}&select=id`,
-  );
-  if (!users.length) {
-    return { error: "Target user not found", status: 404 };
-  }
-  // Authorize from SSO's own active memberships and roles, never caller-supplied roles.
   if (!params.admin_org_id) {
     return { error: "admin_org_id is required", status: 400 };
   }
-  const memberships = await database.query<{ user_id: string; org_id: string; membership_roles?: { roles?: { name: string } | null }[] }>(
-    `memberships?user_id=in.(${encodeURIComponent(params.admin_user_id)},${encodeURIComponent(params.target_user_id)})&status=eq.active&select=user_id,org_id,membership_roles(roles(name))`,
+  const database = db(env);
+  // Authorize from SSO's own memberships and roles, never caller-supplied roles. Every
+  // denial is the same 403, so a caller cannot probe whether a user exists.
+  const memberships = await database.query<{ user_id: string; org_id: string; status: string; membership_roles?: { roles?: { name: string } | null }[] }>(
+    `memberships?user_id=in.(${encodeURIComponent(params.admin_user_id)},${encodeURIComponent(params.target_user_id)})&select=user_id,org_id,status,membership_roles(roles(name))`,
   );
-  const orgRoles = (userId: string) => memberships
-    .filter((m) => m.user_id === userId && m.org_id === params.admin_org_id)
+  const activeOrgRoles = (userId: string) => memberships
+    .filter((m) => m.user_id === userId && m.org_id === params.admin_org_id && m.status === "active")
     .flatMap((m) => (m.membership_roles ?? []).flatMap((entry) => (entry.roles?.name ? [entry.roles.name] : [])));
-  const isOrgAdmin = (roles: string[]) => roles.some((role) => (ADMIN_ROLE_NAMES as readonly string[]).includes(role));
-  const adminRoles = orgRoles(params.admin_user_id);
-  const targetOrgs = new Set(memberships.filter((m) => m.user_id === params.target_user_id).map((m) => m.org_id));
-  if (!isOrgAdmin(adminRoles)) {
+  const holdsAny = (roles: string[], names: readonly string[]) => roles.some((role) => names.includes(role));
+  const adminRoles = activeOrgRoles(params.admin_user_id);
+  const targetRoles = activeOrgRoles(params.target_user_id);
+  const target = memberships.filter((m) => m.user_id === params.target_user_id);
+  if (!holdsAny(adminRoles, ADMIN_ROLE_NAMES)) {
     return { error: "Forbidden: admin role required", status: 403 };
   }
-  if (!targetOrgs.has(params.admin_org_id)) {
+  if (!target.some((m) => m.org_id === params.admin_org_id && m.status === "active")) {
     return { error: "Forbidden: user is not in your organization", status: 403 };
   }
-  // The password is global: an org admin may only reset users who belong to that org alone.
-  if (targetOrgs.size > 1) {
+  // The password is global: an org admin may only reset users who belong to that org
+  // alone, including inactive or suspended memberships elsewhere that could be resumed.
+  if (target.some((m) => m.org_id !== params.admin_org_id)) {
     return { error: "Forbidden: user also belongs to another organization", status: 403 };
   }
-  if (isOrgAdmin(orgRoles(params.target_user_id)) && !adminRoles.includes("owner")) {
+  if (holdsAny(targetRoles, PLATFORM_ROLE_NAMES)) {
+    return { error: "Forbidden: platform staff passwords cannot be reset here", status: 403 };
+  }
+  if (holdsAny(targetRoles, ADMIN_ROLE_NAMES) && !adminRoles.includes("owner")) {
     return { error: "Forbidden: only the owner can reset an administrator's password", status: 403 };
   }
-
   // Hash and update password
   const newHash = await hashPassword(params.new_password);
   await database.update(

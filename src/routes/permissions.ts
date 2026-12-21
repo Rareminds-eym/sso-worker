@@ -17,6 +17,8 @@ import type { Env } from "../types";
 // admin category in skillpassport roleCategories (kept in sync manually —
 // cross-worker imports are not possible from here).
 export const ADMIN_ROLE_NAMES = ["owner", "admin", "company_admin", "school_admin", "college_admin", "university_admin"] as const;
+/** Rareminds platform staff roles; never managed by an organization admin. */
+export const PLATFORM_ROLE_NAMES = ["super_admin", "rm_admin", "rm_manager"] as const;
 
 export type GrantDenialReason =
   | "target_role_not_eligible"
@@ -94,8 +96,8 @@ export function permissionAvailableForOrg(
   return true;
 }
 
-const EDUCATOR_OR_ADMIN_ROLES = ["educator", "school_educator", "college_educator", ...ADMIN_ROLE_NAMES, "super_admin", "rm_admin", "rm_manager"] as const;
-const RECRUITER_OR_ADMIN_ROLES = ["recruiter", "hr", "company_admin", "admin", "owner", "super_admin", "rm_admin", "rm_manager"] as const;
+const EDUCATOR_OR_ADMIN_ROLES = ["educator", "school_educator", "college_educator", ...ADMIN_ROLE_NAMES, ...PLATFORM_ROLE_NAMES] as const;
+const RECRUITER_OR_ADMIN_ROLES = ["recruiter", "hr", "company_admin", "admin", "owner", ...PLATFORM_ROLE_NAMES] as const;
 
 /**
  * Target-role eligibility (product decision 2026-12-09): member-management
