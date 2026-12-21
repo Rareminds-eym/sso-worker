@@ -6,7 +6,7 @@ import type { Env } from '../types';
 
 const id = 'a0000000-0000-4000-8000-000000000001';
 const productId = 'b0000000-0000-4000-8000-000000000001';
-const env = { SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SERVICE_ROLE_KEY: 'synthetic-key' } as Env;
+const env = { SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SECRET_KEY: 'synthetic-key' } as Env;
 const row = () => ({ id, plan_code: `pln_${'a'.repeat(32)}`, product_id: productId, applicable_entities: ['college'],
   entity_config: { college: { max_users: 500 }, subscription_authoring: { schemaVersion: 1, currencies: [{ code: 'INR', minorUnit: 2 }] } } });
 let plan: unknown, products: unknown, transport = vi.fn<typeof fetch>();

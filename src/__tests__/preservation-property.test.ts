@@ -56,7 +56,7 @@ const mockEmailService: Env["EMAIL_SERVICE"] = {
 
 const mockEnv: Env = {
   SUPABASE_URL: 'https://test.supabase.co',
-  SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key',
+  SUPABASE_SECRET_KEY: 'test-service-role-key',
   JWT_PRIVATE_KEY: `-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCZwXMZz+7w2tyS
 NDT3hfcZ7q+NM/0aFAo8o6+3Ck2Lg9wcd+14W0Lani09zZ+Yx4JGzvVSaJFbPWr+

@@ -13,19 +13,22 @@ export interface DbClient {
 }
 
 /**
+ * JSON headers for PostgREST with the server-only secret key.
+ * API keys are not JWTs, so they travel only in the `apikey` header.
+ */
+export function restHeaders(env: Pick<Env, "SUPABASE_SECRET_KEY">): Record<string, string> {
+  return { "Content-Type": "application/json", apikey: env.SUPABASE_SECRET_KEY };
+}
+
+/**
  * Lightweight Supabase REST (PostgREST) client.
- * Uses the service-role key — never expose to clients.
+ * Uses the secret key — never expose to clients.
  * All calls have an AbortController timeout.
  */
 export function db(env: Env): DbClient {
   const base = `${env.SUPABASE_URL}/rest/v1`;
   const rpcBase = `${env.SUPABASE_URL}/rest/v1/rpc`;
-
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    apikey: env.SUPABASE_SERVICE_ROLE_KEY,
-    Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
-  };
+  const headers = restHeaders(env);
 
   function withTimeout(): { signal: AbortSignal; clear: () => void } {
     const controller = new AbortController();

@@ -11,7 +11,7 @@ const capability = (ready: boolean) => ({ version: 1, ready, emailPolicy: 'forbi
 export async function candidateCapabilities(env: Env) {
   const unavailable = () => ({ ...capability(false), reason: 'Candidate dependencies unavailable' });
   if (!readZohoSsoConfig(env).candidateProvisioning || !readZohoSsoConfig(env).projectionDelivery ||
-      !env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY || typeof env.SYNC_QUEUE?.send !== 'function' ||
+      !env.SUPABASE_URL || !env.SUPABASE_SECRET_KEY || typeof env.SYNC_QUEUE?.send !== 'function' ||
       typeof env.ZOHO_CONTROL_PLANE?.validateOperation !== 'function' ||
       typeof env.ZOHO_CONTROL_PLANE?.validateProjectionReceipt !== 'function' ||
       typeof env.ZOHO_CONTROL_PLANE?.candidateProjectionCapabilities !== 'function') return unavailable();

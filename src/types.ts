@@ -79,7 +79,8 @@ export interface Env {
   /** Read-only named capability on the existing dashboard deployment. */
   ZOHO_CONTROL_PLANE?: { validateOperation(grant: unknown): Promise<{ allowed: boolean }>; validateProjectionReceipt?(receipt: unknown): Promise<{ allowed: boolean }>; candidateProjectionCapabilities?(): Promise<unknown> };
   SUPABASE_URL: string;
-  SUPABASE_SERVICE_ROLE_KEY: string;
+  /** Secret API key (`sb_secret_...`); runs as `service_role`, bypasses RLS. */
+  SUPABASE_SECRET_KEY: string;
   JWT_PRIVATE_KEY: string;
   JWT_PUBLIC_KEY: string;
   JWT_KID: string;

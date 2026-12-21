@@ -220,7 +220,7 @@ function createMockQueue() {
 function createEnv(): Env {
   return {
     SUPABASE_URL: "https://identity.example.com",
-    SUPABASE_SERVICE_ROLE_KEY: "service-key",
+    SUPABASE_SECRET_KEY: "service-key",
     RATE_LIMIT_KV: createMockKV(),
     SYNC_QUEUE: createMockQueue(),
     ALLOWED_ORIGINS: "",

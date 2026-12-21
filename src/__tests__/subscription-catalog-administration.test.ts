@@ -21,7 +21,7 @@ let transport = vi.fn<typeof fetch>();
 const hybridRow = { id: hybrid, plan_code: 'hybrid', product_id: product, is_active: true };
 beforeAll(async () => {
   keys = await generateKeyPair('RS256');
-  env = { SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SERVICE_ROLE_KEY: 'synthetic-key', JWT_PUBLIC_KEY: await exportSPKI(keys.publicKey),
+  env = { SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SECRET_KEY: 'synthetic-key', JWT_PUBLIC_KEY: await exportSPKI(keys.publicKey),
     SYNC_QUEUE: { send: vi.fn().mockResolvedValue(undefined), sendBatch: vi.fn().mockResolvedValue(undefined) } } as unknown as Env;
 });
 beforeEach(() => {

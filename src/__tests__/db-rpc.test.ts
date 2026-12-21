@@ -3,7 +3,7 @@ import { db } from '../lib/db';
 
 const environment = {
   SUPABASE_URL: 'https://synthetic.invalid',
-  SUPABASE_SERVICE_ROLE_KEY: 'synthetic-service-key',
+  SUPABASE_SECRET_KEY: 'synthetic-service-key',
 } as Parameters<typeof db>[0];
 
 afterEach(() => vi.unstubAllGlobals());
