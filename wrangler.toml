@@ -80,6 +80,8 @@ max_batch_timeout = 5
 
 [[queues.consumers]]
 queue = "learner-admission-queue"
+# One message per invocation: each hashes up to 20 passwords (bcrypt), and more would exceed the CPU limit.
+max_batch_size = 1
 max_retries = 3
 max_concurrency = 1
 dead_letter_queue = "learner-admission-dlq"
@@ -137,6 +139,8 @@ max_batch_timeout = 5
 
 [[env.dev.queues.consumers]]
 queue = "learner-admission-queue-dev"
+# One message per invocation: each hashes up to 20 passwords (bcrypt), and more would exceed the CPU limit.
+max_batch_size = 1
 max_retries = 3
 max_concurrency = 1
 dead_letter_queue = "learner-admission-dlq-dev"
@@ -210,6 +214,8 @@ max_batch_timeout = 5
 
 [[env.qa.queues.consumers]]
 queue = "learner-admission-queue-qa"
+# One message per invocation: each hashes up to 20 passwords (bcrypt), and more would exceed the CPU limit.
+max_batch_size = 1
 max_retries = 3
 max_concurrency = 1
 dead_letter_queue = "learner-admission-dlq-qa"
