@@ -16,7 +16,7 @@ import type { Env } from "../types";
 // Roles whose holders count as org admins for target protection. Mirrors the
 // admin category in skillpassport roleCategories (kept in sync manually —
 // cross-worker imports are not possible from here).
-const ADMIN_ROLE_NAMES = ["owner", "admin", "company_admin", "school_admin", "college_admin", "university_admin"] as const;
+export const ADMIN_ROLE_NAMES = ["owner", "admin", "company_admin", "school_admin", "college_admin", "university_admin"] as const;
 
 export type GrantDenialReason =
   | "target_role_not_eligible"
