@@ -1,4 +1,4 @@
-import { signupWithFreeEntry } from '../lib/subscriptions/free-entry';
+import { isSelfSignupRole, signupWithFreeEntry } from '../lib/subscriptions/free-entry';
 import { audit } from "../lib/audit";
 import { SESSION_TTL_MS, PLATFORM_ORG_ID } from "../lib/constants";
 import { db } from "../lib/db";
@@ -33,6 +33,10 @@ async function signupMemberImpl(
 ): Promise<Record<string, unknown>> {
   if (!params.email || !params.password || !params.role) {
     return { error: "email, password, and role are required", status: 400 };
+  }
+  // Self-signup never chooses its organization; invites own org placement.
+  if (!isSelfSignupRole('member', params.role) || params.org_id != null) {
+    return { error: "Invalid role specified", status: 400 };
   }
 
   const emailErr = validateEmail(params.email);

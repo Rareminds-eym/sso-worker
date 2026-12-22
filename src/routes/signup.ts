@@ -1,4 +1,4 @@
-import { signupWithFreeEntry } from '../lib/subscriptions/free-entry';
+import { isSelfSignupRole, signupWithFreeEntry } from '../lib/subscriptions/free-entry';
 import { audit } from "../lib/audit";
 import { SESSION_TTL_MS } from "../lib/constants";
 import { db } from "../lib/db";
@@ -48,6 +48,7 @@ export async function performSignup(
   // role is optional, defaults to 'owner'
   const role = body.role || 'owner';
   console.log('[SSO] signup: Using role:', role);
+  if (!isSelfSignupRole('organization', role)) return { error: "Invalid role specified", status: 400 };
 
   const emailErr = validateEmail(body.email);
   if (emailErr) {

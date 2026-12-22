@@ -32,9 +32,9 @@ describe('verified signup free-entry owner transport', () => {
     await signupWithFreeEntry(database, 'member', { p_role: 'learner' });
     expect(rpc).toHaveBeenLastCalledWith('signup_with_subscription_entry', expect.objectContaining({ p_kind: 'member' }));
   });
-  it('retains normal signup for an unrelated role without manufacturing free intent', async () => {
-    await signupWithFreeEntry(database, 'member', { p_role: 'school_educator' });
-    expect(rpc).toHaveBeenCalledExactlyOnceWith('signup_member', { p_role: 'school_educator' });
+  it('rejects an unrouted self-signup role without calling the signup RPCs', async () => {
+    await expect(signupWithFreeEntry(database, 'member', { p_role: 'school_educator' })).rejects.toThrow('Invalid role');
+    expect(rpc).not.toHaveBeenCalled();
   });
   it('never attempts another signup path when the new owner operation fails', async () => {
     rpc.mockRejectedValueOnce(new Error('owner unavailable'));
