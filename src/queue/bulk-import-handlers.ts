@@ -2,10 +2,15 @@
  * Generic queue handlers for bulk CSV imports (learner / faculty).
  *
  * Two factories:
- *  - createCsvParseHandler: parse CSV → validate → pre-hash temp passwords →
+ *  - createCsvParseHandler: parse CSV → validate → generate temp passwords →
  *    chunk into per-entity batches → enqueue create-* messages.
- *  - createBatchHandler: create users + memberships via lib/bulk-import's
- *    shared auth-db layer, then publish sync events + invitation emails.
+ *  - createBatchHandler: hash this batch's temp passwords, create users +
+ *    memberships via lib/bulk-import's shared auth-db layer, then publish sync
+ *    events + invitation emails.
+ *
+ * Hashing (bcrypt) is the CPU-heavy part, so it runs per create-* message and
+ * never for the whole file: one invocation would exceed the Worker CPU limit.
+ * wrangler.toml keeps max_batch_size = 1 on this queue for the same reason.
  *
  * Entity-specific behavior (validation, mapping, user_metadata shape, sync
  * events, email template) lives in a BulkImportAdapter (see bulk-import-adapters).
@@ -46,6 +51,9 @@ export interface BulkItem {
 	password_hash: string;
 	temp_password: string;
 }
+
+/** A row as queued. Only messages queued before hashing moved to the create stage carry password_hash. */
+type QueuedBulkItem = Omit<BulkItem, "password_hash"> & { password_hash?: string };
 
 export interface SyncEventLike {
 	type: string;
@@ -141,11 +149,11 @@ export function createCsvParseHandler<TData>(adapter: BulkImportAdapter<TData>) 
 			let invalidCount = 0;
 			const errorRecords: Array<{ rowNumber: number; email: string; error: string }> = [];
 
-			type HashResult =
+			type RowResult =
 				| { rowNumber: number; error: string; email: string }
-				| { rowNumber: number; email: string; passwordHash: string; tempPassword: string; data: TData };
+				| { rowNumber: number; email: string; tempPassword: string; data: TData };
 
-		const hashPromises = rows.map(async (rawRow, i) => {
+		const results = rows.map((rawRow, i): RowResult => {
 			const rowNumber = i + 1;
 			const row = adapter.normalizeRow ? adapter.normalizeRow(rawRow) : rawRow;
 			const validation = adapter.validateRow(row, rowNumber);
@@ -154,11 +162,8 @@ export function createCsvParseHandler<TData>(adapter: BulkImportAdapter<TData>) 
 			}
 			const email = row.email.toLowerCase().trim();
 			const tempPassword = generateTempPassword();
-			const passwordHash = await hashPassword(tempPassword);
-			return { rowNumber, email, passwordHash, tempPassword, data: adapter.mapRow(row) };
+			return { rowNumber, email, tempPassword, data: adapter.mapRow(row) };
 		});
-
-			const results: HashResult[] = await Promise.all(hashPromises);
 
 			const batchSize = adapter.batchSize ?? 20;
 			const itemBatches: Array<Record<string, unknown>[]> = [];
@@ -172,7 +177,6 @@ export function createCsvParseHandler<TData>(adapter: BulkImportAdapter<TData>) 
 					currentBatch.push({
 						row_number: result.rowNumber,
 						email: result.email,
-						password_hash: result.passwordHash,
 						temp_password: result.tempPassword,
 						[adapter.itemDataKey]: result.data,
 					});
@@ -213,7 +217,7 @@ export function createCsvParseHandler<TData>(adapter: BulkImportAdapter<TData>) 
 			}
 
 			console.log(
-				`[SSO] Batch ${batch_id}: Enqueued ${itemBatches.length} batches (${validCount} valid, passwords pre-hashed), ${invalidCount} invalid rows`,
+				`[SSO] Batch ${batch_id}: Enqueued ${itemBatches.length} batches (${validCount} valid), ${invalidCount} invalid rows`,
 			);
 			message.ack();
 		} catch (error) {
@@ -235,7 +239,7 @@ export function createBatchHandler<TData>(adapter: BulkImportAdapter<TData>) {
 		message: QueueMessage<BatchCreateMessage>,
 	): Promise<void> {
 		const { batch_id, batch_index, organization_id } = body;
-		const items = (body[adapter.itemKey] as BulkItem[] | undefined) ?? [];
+		const items = (body[adapter.itemKey] as QueuedBulkItem[] | undefined) ?? [];
 
 		try {
 			console.log(`[SSO] Processing batch ${batch_index} with ${items.length} items`);
@@ -256,19 +260,25 @@ export function createBatchHandler<TData>(adapter: BulkImportAdapter<TData>) {
 				}
 			}
 
+			// After the seat check, so rows without a seat are not hashed.
+			const itemsToCreate: BulkItem[] = [];
+			for (const item of itemsToProcess) {
+				itemsToCreate.push({ ...item, password_hash: item.password_hash ?? (await hashPassword(item.temp_password)) });
+			}
+
 			const { createdUsers, rowErrors } =
-				itemsToProcess.length > 0
+				itemsToCreate.length > 0
 					? await createUsersAndMemberships(
 							env,
 							{ batch_id, batch_index, organization_id },
-							itemsToProcess,
+							itemsToCreate,
 							adapter.buildUser,
 							adapter.roleName,
 						)
 					: { createdUsers: [], rowErrors: [] };
 
 			const allRowErrors = [...rowErrors, ...seatRowErrors];
-			const itemsByEmail = new Map(itemsToProcess.map((item) => [item.email, item]));
+			const itemsByEmail = new Map(itemsToCreate.map((item) => [item.email, item]));
 			await publishBatchSyncEvents(env, createdUsers, itemsByEmail, organization_id, batch_id, adapter);
 
 			await updateBatchProgress(env, batch_id, {
