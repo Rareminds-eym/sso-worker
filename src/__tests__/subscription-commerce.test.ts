@@ -480,7 +480,7 @@ describe('actual commerce issuer/provider boundary (isolated database contract)'
       }
       return Response.json(await f.database.query(path));
     }));
-    const database = db({ SUPABASE_URL: 'https://synthetic.invalid', SUPABASE_SERVICE_ROLE_KEY: 'synthetic' } as Parameters<typeof db>[0]);
+    const database = db({ SUPABASE_URL: 'https://synthetic.invalid', SUPABASE_SECRET_KEY: 'synthetic' } as Parameters<typeof db>[0]);
     await executeSubscriptionCommerce(database, f.provider, actor, id(5), id(7), baseRequest());
     const request = { kind: 'order', subscriptionId: id(2), subject: actor.subject, expectedVersion: 0, expectedRevisionId: id(4), quoteId: id(7) };
     const result = await executeSubscriptionCommerce(database, f.provider, actor, id(5), id(8), request);

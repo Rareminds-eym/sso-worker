@@ -20,7 +20,7 @@ const bundle = () => ({ schemaVersion: 1, draft: { schemaVersion: 2, id: revisio
 const features = [{ key: 'ai', type: 'metered' }];
 beforeAll(async () => {
   keys = await generateKeyPair('RS256');
-  env = { SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SERVICE_ROLE_KEY: 'synthetic-key', JWT_PUBLIC_KEY: await exportSPKI(keys.publicKey) } as Env;
+  env = { SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SECRET_KEY: 'synthetic-key', JWT_PUBLIC_KEY: await exportSPKI(keys.publicKey) } as Env;
 });
 beforeEach(() => {
   live = { roles: ['super_admin'], membership_status: 'active' }; users = [{ id: actor, is_blocked: false }]; plans = [plan()];

@@ -3,7 +3,7 @@ import { SsoWorker } from '../index';
 import { db } from '../lib/db';
 import type { Env } from '../types';
 
-const environment = { SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SERVICE_ROLE_KEY: 'synthetic-service-key' } as Env;
+const environment = { SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SECRET_KEY: 'synthetic-service-key' } as Env;
 const planId = 'a0000000-0000-4000-8000-000000000001';
 let transport = vi.fn<typeof fetch>();
 beforeEach(() => {

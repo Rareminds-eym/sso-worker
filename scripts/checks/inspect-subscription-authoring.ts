@@ -29,12 +29,12 @@ function owner(app: string, tables: readonly string[]) {
   assert.equal(origin.protocol, 'http:');
   assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname));
   assert.ok(!origin.username && !origin.password && !origin.search && !origin.hash && origin.pathname === '/');
-  assert.ok(env.SUPABASE_SERVICE_ROLE_KEY?.trim());
+  assert.ok(env.SUPABASE_SECRET_KEY?.trim());
   async function read(path: string, method: 'GET' | 'HEAD' = 'GET') {
     assert.ok(tables.includes(path.split('?')[0]));
     const url = new URL('/rest/v1/' + path, origin);
     const response = await fetch(url, { method, redirect: 'error', signal: AbortSignal.timeout(15000),
-      headers: { apikey: env.SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+      headers: { apikey: env.SUPABASE_SECRET_KEY,
         ...(method === 'HEAD' ? { Prefer: 'count=exact' } : {}) } });
     if (!response.ok) { await response.body?.cancel(); throw new Error('Configured owner read failed'); }
     return response;
