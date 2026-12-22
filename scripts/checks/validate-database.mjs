@@ -24,6 +24,22 @@ export function validTimestamp(timestamp) {
 }
 
 // Tokenize SQL so comments, quoted identifiers and literal text are not treated as commands.
+// `supabase migration new` names the file `<UTC YYYYMMDDHHMMSS>_<name>.sql` from the clock at
+// creation (supabase/cli apps/cli/src/command-internal/migration-file.ts formatMigrationTimestamp).
+// A filename cannot prove its origin, so this rejects the two signs of a hand-written one:
+//  - a timestamp later than the commit that added the file (the file cannot predate itself);
+//  - a round time (HH:MM:00, or 00:00:0N numbering), which the CLI produces for about 1 in
+//    3,600 files; if a real CLI file hits one, run `migration new` again.
+// The skew allows a commit made on a machine whose clock is slightly behind the creator's.
+export const CLI_CLOCK_SKEW_MS = 5 * 60 * 1000;
+export function cliTimestampProblem(timestamp, addedAtMs) {
+  const created = Date.UTC(+timestamp.slice(0, 4), +timestamp.slice(4, 6) - 1, +timestamp.slice(6, 8),
+    +timestamp.slice(8, 10), +timestamp.slice(10, 12), +timestamp.slice(12, 14));
+  if (created > addedAtMs + CLI_CLOCK_SKEW_MS) return 'timestamp is later than when the file was added';
+  // HH:MM:00, or 00:00:0N sequence numbering.
+  if (timestamp.slice(10) === '0000' || /^00000\d$/.test(timestamp.slice(8))) return 'timestamp is a round time';
+  return null;
+}
 function sqlTokens(sql) {
   const tokens = [];
   for (let i = 0; i < sql.length;) {
@@ -140,8 +156,22 @@ export function migrationDataCommands(sql) {
   return [...violations];
 }
 
+/**
+ * When a new migration entered the repository: the committer time of the commit that added it,
+ * or now for a file not committed yet (a local pre-commit run). Fails closed when history is
+ * missing, because a shallow clone would otherwise make every file look uncommitted.
+ */
+export function fileAddedAt(git, path) {
+  const committed = git(['log', '--diff-filter=A', '--format=%ct', '-1', '--', path]);
+  if (committed) return Number(committed) * 1000;
+  if (git(['status', '--porcelain', '--untracked-files=all', '--', path])) return Date.now();
+  throw new Error(`${path}: cannot find the commit that added this migration. Fetch full history (actions/checkout fetch-depth: 0).`);
+}
 export function validateDatabase({ root = process.cwd(), base = 'origin/dev', exactBase = false } = {}) {
   const git = args => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 }).trim();
+  if (git(['rev-parse', '--is-shallow-repository']) === 'true') {
+    throw new Error('Shallow clone: migration history checks need full history (actions/checkout fetch-depth: 0).');
+  }
   // Missing references fail closed; never silently skip history protection.
   const reference = git(['rev-parse', '--verify', `${base}^{commit}`]);
   const ancestor = exactBase ? reference : git(['merge-base', reference, 'HEAD']);
@@ -177,19 +207,30 @@ export function validateDatabase({ root = process.cwd(), base = 'origin/dev', ex
     if (timestamps.has(key)) errors.push(`${path}: timestamp duplicates ${timestamps.get(key)} in the same sequence.`);
     timestamps.set(key, path);
     if (migration && !baseline.has(path) && latest && match[1] <= latest) errors.push(`${path}: new migration must sort after baseline migration timestamp ${latest}.`);
+    if (migration && !baseline.has(path)) {
+      const problem = cliTimestampProblem(match[1], fileAddedAt(git, path));
+      if (problem) errors.push(`${path}: ${problem}. Create migrations with \`npx supabase migration new <name>\` and keep the generated filename.`);
+    }
   }
   return { errors, legacy, ancestor, checked: files.length };
 }
 
+/** GitHub Actions shows `::error file=…::` lines on the PR diff; elsewhere print plain text. */
+export function annotate(error, env = process.env) {
+  if (env.GITHUB_ACTIONS !== 'true') return `ERROR: ${error}`;
+  const escape = value => value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  const file = error.match(/^(supabase\/[^:]+\.sql): /)?.[1];
+  return file ? `::error file=${escape(file).replace(/,/g, '%2C')}::${escape(error.slice(file.length + 2))}` : `::error::${escape(error)}`;
+}
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const args = process.argv.slice(2);
     const baseIndex = args.indexOf('--base');
     if (baseIndex !== -1 && !args[baseIndex + 1]) throw new Error('--base requires a Git reference');
     const result = validateDatabase({ base: baseIndex === -1 ? process.env.DB_BASE_REF || 'origin/dev' : args[baseIndex + 1], exactBase: args.includes('--exact-base') });
-    for (const error of result.errors) console.error(`ERROR: ${error}`);
+    for (const error of result.errors) console.error(annotate(error));
     if (result.legacy.length) console.log(`Grandfathered ${result.legacy.length} existing SQL filenames; new filenames must follow the timestamp convention.`);
     console.log(`Checked ${result.checked} SQL filenames and migration history against ${result.ancestor}.`);
     process.exitCode = result.errors.length ? 1 : 0;
-  } catch (error) { console.error(`Database validation failed: ${error.message}`); process.exitCode = 1; }
+  } catch (error) { console.error(annotate(`Database validation failed: ${error.message}`)); process.exitCode = 1; }
 }
