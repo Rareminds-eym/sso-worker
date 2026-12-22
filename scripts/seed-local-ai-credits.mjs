@@ -15,10 +15,10 @@ function sql(statement) {
 if (sql(`SELECT EXISTS(SELECT 1 FROM public.users WHERE id='${userId}');`) !== 't') throw new Error('Local user not found');
 const productId = sql("SELECT id FROM public.products WHERE code='skillpassport';");
 if (!/^[a-f0-9-]{36}$/i.test(productId)) throw new Error('Local SkillPassport product missing');
-for (const name of ['20270418000009_generic_ai_wallet.sql', '20270418000010_generic_ai_wallet_functions.sql', '20270418000011_generic_ai_wallet_legacy_transfer.sql', '20270418000012_ai_wallet_balance_snapshot.sql', '20270418000013_ai_wallet_execution_billing.sql', '20270418000014_skillpassport_shared_ai_funding.sql', '20270418000015_retire_ai_balance_cache_sync.sql', '20270418000016_archive_retired_credit_display.sql', '20270418000017_voice_embedding_funding.sql']) {
+for (const name of ['20270417000009_generic_ai_wallet.sql', '20270417000010_generic_ai_wallet_functions.sql', '20270417000011_generic_ai_wallet_legacy_transfer.sql', '20270417000012_ai_wallet_balance_snapshot.sql', '20270417000013_ai_wallet_execution_billing.sql', '20270417000014_skillpassport_shared_ai_funding.sql', '20270417000015_retire_ai_balance_cache_sync.sql', '20270417000016_archive_retired_credit_display.sql', '20270417000017_voice_embedding_funding.sql']) {
   const version = name.split('_')[0];
   // Renaming files must not reapply SQL already recorded under its original version.
-  const previousVersion = version.replace(/^202704180000/, '202703280200');
+  const previousVersion = version.replace(/^202704170000/, '202703280200');
   if (sql(`SELECT EXISTS(SELECT 1 FROM supabase_migrations.schema_migrations WHERE version IN ('${version}','${previousVersion}'));`) === 't') continue;
   const migration = readFileSync(new URL(`../supabase/migrations/${name}`, import.meta.url), 'utf8');
   sql(migration.replace(/COMMIT;\s*$/, `INSERT INTO supabase_migrations.schema_migrations(version) VALUES('${version}');\nCOMMIT;`));
