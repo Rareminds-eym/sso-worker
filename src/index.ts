@@ -12,7 +12,7 @@ import {
 import { getBatch, type BatchMetadata } from "./lib/batch-kv";
 import { PLATFORM_ORG_ID, SESSION_TTL_MS } from "./lib/constants";
 import { addMonths, parseDurationMonths } from "./lib/date";
-import { db } from "./lib/db";
+import { db, restHeaders } from "./lib/db";
 import { fetchWithTimeout } from "./lib/fetch-timeout";
 import { generateRefreshToken, hashToken } from "./lib/hash";
 import { exportPemAsJwk, getPublicJWK, signAccessToken, verifyAccessToken } from "./lib/jwt";
@@ -2583,9 +2583,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
   }): Promise<{ success: boolean; alreadyProvisioned?: boolean }> {
     const base = `${this.env.SUPABASE_URL}/rest/v1`;
     const headers = {
-      "Content-Type": "application/json",
-      apikey: this.env.SUPABASE_SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${this.env.SUPABASE_SERVICE_ROLE_KEY}`,
+      ...restHeaders(this.env),
       Prefer: "resolution=merge-duplicates,return=representation",
     };
     const database = db(this.env);

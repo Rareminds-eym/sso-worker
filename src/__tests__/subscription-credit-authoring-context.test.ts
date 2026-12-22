@@ -6,7 +6,7 @@ import type { Env } from '../types';
 
 const id = 'a0000000-0000-4000-8000-000000000001', productId = 'b0000000-0000-4000-8000-000000000001';
 const timeId = 'c0000000-0000-4000-8000-000000000001';
-const env = { SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SERVICE_ROLE_KEY: 'synthetic-key' } as Env;
+const env = { SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SECRET_KEY: 'synthetic-key' } as Env;
 const pool = () => ({ key: 'learner_ai', featureKey: 'ai_credits', recipient: 'managed_learner', audiences: ['college'] });
 const calendar = () => ({ id: timeId, timeZone: 'Asia/Kolkata', monthlyAnchor: 'subscription_anniversary',
   monthDayOverflow: 'clamp', ambiguousTime: 'reject', nonexistentTime: 'reject' });

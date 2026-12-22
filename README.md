@@ -333,7 +333,7 @@ npm run generate-keys                          # 3. Generate RS256 keys
 cat private.pem | wrangler secret put JWT_PRIVATE_KEY  # 4. Set secrets
 cat public.pem  | wrangler secret put JWT_PUBLIC_KEY
 echo "key-1"    | wrangler secret put JWT_KID
-wrangler secret put SUPABASE_SERVICE_ROLE_KEY
+wrangler secret put SUPABASE_SECRET_KEY
 npm run deploy                                 # 5. Deploy
 ```
 
@@ -371,7 +371,7 @@ ALLOWED_APP_URLS   = "https://yourapp.com"
 | `SUPABASE_URL` | var | Supabase project URL |
 | `ALLOWED_ORIGINS` | var | Comma-separated CORS origins |
 | `ALLOWED_APP_URLS` | var | Comma-separated allowlist of base URLs for email links (required, e.g. `https://yourapp.com,https://admin.yourapp.com`) |
-| `SUPABASE_SERVICE_ROLE_KEY` | secret | Supabase service role key (bypasses RLS) |
+| `SUPABASE_SECRET_KEY` | secret | Supabase secret key (`sb_secret_...`, bypasses RLS) |
 | `JWT_PRIVATE_KEY` | secret | PEM-encoded RS256 private key |
 | `JWT_PUBLIC_KEY` | secret | PEM-encoded RS256 public key |
 | `JWT_KID` | secret | Key ID for JWT header and JWKS (e.g. `key-1`) |

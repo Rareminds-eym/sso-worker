@@ -111,7 +111,8 @@ describe('parse-teacher-csv handler', () => {
     const sent = send.mock.calls[0][0];
     expect(sent).toMatchObject({ type: 'create-teacher-batch', batch_id: 'B1', organization_id: 'school-1' });
     expect(sent.teachers).toHaveLength(1);
-    expect(sent.teachers[0]).toMatchObject({ email: 'asha.rao@example.com', password_hash: 'fixture-hash', teacher_data: { role: 'principal' } });
+    expect(sent.teachers[0]).toMatchObject({ email: 'asha.rao@example.com', temp_password: 'Temp-Pass-1', teacher_data: { role: 'principal' } });
+    expect(sent.teachers[0]).not.toHaveProperty('password_hash'); // hashed later, in the create stage
   });
 
   it('is reachable through the queue router', async () => {

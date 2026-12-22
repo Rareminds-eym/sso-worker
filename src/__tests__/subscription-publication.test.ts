@@ -44,7 +44,7 @@ let live: unknown, stored: unknown, published: unknown, canonical = plan();
 beforeAll(async () => {
   keys = await generateKeyPair('RS256');
   env = {
-    SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SERVICE_ROLE_KEY: 'synthetic-database-key',
+    SUPABASE_URL: 'https://sso.example.invalid', SUPABASE_SECRET_KEY: 'synthetic-database-key',
     JWT_PUBLIC_KEY: await exportSPKI(keys.publicKey), SKILLPASSPORT_URL: 'https://app.example.invalid',
     INTERNAL_WEBHOOK_SECRET: 'synthetic-internal-secret', SYNC_QUEUE: {
       send: vi.fn().mockResolvedValue(undefined), sendBatch: vi.fn().mockResolvedValue(undefined),

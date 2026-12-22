@@ -9,7 +9,7 @@ import type { Env } from '../types';
 const id = '10000000-0000-4000-8000-000000000001';
 const projectionCapability = { version: 1, ready: true, emailPolicy: 'forbidden', verifiesPostconditions: true, privateProfiles: true };
 const enabled = { ZOHO_CANDIDATE_PROVISIONING_ENABLED: 'true', ZOHO_PROJECTION_DELIVERY_ENABLED: 'true',
-  SUPABASE_URL: 'http://127.0.0.1:54321', SUPABASE_SERVICE_ROLE_KEY: 'fixture', SYNC_QUEUE: { send: vi.fn() },
+  SUPABASE_URL: 'http://127.0.0.1:54321', SUPABASE_SECRET_KEY: 'fixture', SYNC_QUEUE: { send: vi.fn() },
   ZOHO_CONTROL_PLANE: { validateOperation: vi.fn(), validateProjectionReceipt: vi.fn(), candidateProjectionCapabilities: vi.fn() } } as unknown as Env;
 beforeEach(() => { vi.resetAllMocks(); mocks.validate.mockResolvedValue({ allowed: true });
   vi.mocked(enabled.ZOHO_CONTROL_PLANE!.candidateProjectionCapabilities!).mockResolvedValue(projectionCapability);
@@ -53,7 +53,7 @@ describe('silent canonical candidate transaction boundary', () => {
     expect(enabled.ZOHO_CONTROL_PLANE!.candidateProjectionCapabilities).toHaveBeenCalledOnce();
     expect(enabled.SYNC_QUEUE.send).not.toHaveBeenCalled();
   });
-  it.each([{ ZOHO_PROJECTION_DELIVERY_ENABLED: 'false' }, { SYNC_QUEUE: undefined }, { SUPABASE_SERVICE_ROLE_KEY: '' },
+  it.each([{ ZOHO_PROJECTION_DELIVERY_ENABLED: 'false' }, { SYNC_QUEUE: undefined }, { SUPABASE_SECRET_KEY: '' },
     { ZOHO_CONTROL_PLANE: { validateOperation() {} } }])('denies missing runtime dependency %j before writing', async patch => {
     const env = { ...enabled, ...patch } as Env;
     expect((await candidateCapabilities(env)).ready).toBe(false);
