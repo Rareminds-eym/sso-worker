@@ -24,6 +24,8 @@ jobs:
         with:
           node-version: 22.x
 
+      - name: Test Database Rules Checker
+        run: npm run test:scripts
       - name: Validate Database Rules
         env:
           EVENT_NAME: ${{ github.event_name }}
