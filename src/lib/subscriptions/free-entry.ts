@@ -34,12 +34,17 @@ export function freeSignupPolicy(value: unknown = configuration) {
   return { schemaVersion: 1, productCode, signupRoles, memberRoles };
 }
 
+/** Roles a caller may choose for itself at signup (config/subscriptions/free-signup.json). */
+export function isSelfSignupRole(kind: SignupKind, role: unknown): boolean {
+  const policy = freeSignupPolicy();
+  return typeof role === 'string' && Object.hasOwn(kind === 'member' ? policy.memberRoles : policy.signupRoles, role);
+}
 /** Signup and its free-entry intent share the existing owner database transaction. */
 export async function signupWithFreeEntry<T>(database: Database, kind: SignupKind, signup: Record<string, unknown>): Promise<T> {
   const policy = freeSignupPolicy(), role = text(signup.p_role, 'freeSignup.role');
   const bindings = kind === 'member' ? policy.memberRoles : policy.signupRoles;
-  // Other canonical roles retain their existing signup operation, without a free-entry intent.
-  if (!Object.hasOwn(bindings, role)) return database.rpc<T>(kind === 'member' ? 'signup_member' : 'signup_user', signup);
+  // Self-signup may only create roles the server-owned free-signup policy routes.
+  if (!Object.hasOwn(bindings, role)) throw new Error('Invalid role specified');
   return database.rpc<T>('signup_with_subscription_entry', { p_kind: kind, p_signup: signup, p_policy: policy });
 }
 
