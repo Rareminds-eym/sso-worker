@@ -73,8 +73,8 @@ export function partitionByExistingEmail<T extends EmailRow>(
 /**
  * Per-row error for an email that already maps to an SSO user.
  */
-export function existingUserError(hasMembershipInOrg: boolean): "User already exists" | "Already a member of this college" {
-  return hasMembershipInOrg ? "Already a member of this college" : "User already exists";
+export function existingUserError(hasMembershipInOrg: boolean): "User already exists" | "Already a member of this organization" {
+  return hasMembershipInOrg ? "Already a member of this organization" : "User already exists";
 }
 
 /**
