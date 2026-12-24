@@ -4,6 +4,13 @@ import { hashPassword } from "../lib/hash";
 import type { Env } from "../types";
 import { PLATFORM_ROLE_NAMES } from "./permissions";
 
+/** Platform staff roles exist only in the platform organization. */
+function assertPlatformRoleScope(role: string, orgId: string): void {
+	if ((PLATFORM_ROLE_NAMES as readonly string[]).includes(role) && orgId !== PLATFORM_ORG_ID) {
+		throw new Error("Platform roles can only be assigned in the platform organization");
+	}
+}
+
 /**
  * Create member (admin-initiated user creation via RPC)
  * Calls the signup_member postgres function to create user, org, membership atomically
@@ -21,7 +28,7 @@ export async function performCreateMember(
 	if (!data.email || !data.password || !data.role || !data.org_id) {
 		throw new Error("email, password, role, and org_id are required");
 	}
-
+	assertPlatformRoleScope(data.role, data.org_id);
 	const email = data.email.toLowerCase().trim();
 	const password_hash = await hashPassword(data.password);
 	const database = db(env);
@@ -202,10 +209,7 @@ export async function performAssignMembershipRole(
 		),
 	]);
 	if (!membership || !roleRow) throw new Error("Membership or role not found");
-	// Platform staff roles exist only in the platform organization.
-	if ((PLATFORM_ROLE_NAMES as readonly string[]).includes(roleRow.name) && membership.org_id !== PLATFORM_ORG_ID) {
-		throw new Error("Platform roles can only be assigned in the platform organization");
-	}
+	assertPlatformRoleScope(roleRow.name, membership.org_id);
 	const existing = await database.query<{ id: string }>(
 		`membership_roles?membership_id=eq.${encodeURIComponent(data.membership_id)}&role_id=eq.${encodeURIComponent(data.role_id)}&select=id`,
 	);
