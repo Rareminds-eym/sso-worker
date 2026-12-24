@@ -41,7 +41,8 @@ describe('authoritative projection synchronization', () => {
     expect(db.query).toHaveBeenCalledWith(`subscriptions?id=in.(${subscription})&user_id=eq.${user}&order=id.asc`, undefined, 'json-array');
     expect(io.lifecycle).toHaveBeenCalledWith(db, subscription, product,
       { kind: isOrganization ? 'organization' : 'user', id: isOrganization ? organization : user });
-    expect(io.publish).toHaveBeenCalledExactlyOnceWith(queue, ctx, 'subscription.created', source);
+    expect(io.publish).toHaveBeenCalledExactlyOnceWith(queue, ctx, 'subscription.created',
+      { ...source, lifecycle_state: { planId: plan, revisionId: revision, status: 'active', version: 1 } });
   });
   it.each([[], [{ ...row(), user_id: id(9) }], [row(), row()]].map(rows => ({ rows })))('rejects missing, foreign or duplicated owner rows %#', async ({ rows }) => {
     const db = database(); db.query.mockResolvedValue(rows);

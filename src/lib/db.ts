@@ -46,16 +46,27 @@ export function db(env: Env): DbClient {
   async function fetchWithRetry(input: string, init: RequestInit): Promise<Response> {
     // A dropped connection may follow a committed write, so only repeat calls
     // that are safe to repeat; a retried POST (insert, rpc) could run twice.
+    // Each attempt gets a FRESH timeout signal: reusing the caller's already-
+    // aborted signal made every retry fail instantly with AbortError, which
+    // then propagated uncaught and hung the request until runtime cancel.
     const method = (init.method ?? 'GET').toUpperCase();
     const maxAttempts = ['GET', 'HEAD', 'PATCH', 'DELETE'].includes(method) ? 3 : 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const attemptController = new AbortController();
+      const timer = setTimeout(() => attemptController.abort(), DB_TIMEOUT_MS);
+      const signal = init.signal && typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
+        ? AbortSignal.any([init.signal, attemptController.signal])
+        : attemptController.signal;
       try {
-        return await fetch(input, init);
+        return await fetch(input, { ...init, signal });
       } catch (err) {
         const retryable = (err as { retryable?: boolean })?.retryable === true
+          || (err as { name?: string })?.name === 'AbortError'
           || /network connection lost/i.test(err instanceof Error ? err.message : String(err));
         if (!retryable || attempt === maxAttempts) throw err;
         await new Promise((r) => setTimeout(r, 150 * attempt));
+      } finally {
+        clearTimeout(timer);
       }
     }
     throw new Error('unreachable');

@@ -45,7 +45,7 @@ import { installSubscriptionCatalog, makeSubscriptionCatalogAvailable, retireLeg
 import { parseCommerceRequest } from './lib/subscriptions/commerce';
 import { CommerceRejection, recoverCapturedCommercePayment, refundCapturedCommercePayment } from './lib/subscriptions/commerce-persistence';
 import { listPublishedCatalogForAdministration, readPendingCommerceCheckout } from './lib/subscriptions/consumers';
-import { publishCommittedSubscription, readPlanSyncInventory } from "./lib/subscriptions/projection-sync";
+import { publishCommittedSubscription, readPlanSyncInventory, withSubscriptionLifecycleState } from "./lib/subscriptions/projection-sync";
 import { CatalogValidationError } from './lib/subscriptions/validation';
 import { publishSyncEvent } from "./lib/sync-queue";
 import { handleQueueBatch } from "./queue/queue-router";
@@ -640,7 +640,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
 
     const updated = await database.queryOne<Record<string, unknown>>(`subscriptions?id=eq.${encodeURIComponent(subscriptionId)}`);
     if (updated) {
-      publishSyncEvent(this.env.SYNC_QUEUE, this.ctx, 'subscription.updated', updated);
+      publishSyncEvent(this.env.SYNC_QUEUE, this.ctx, 'subscription.updated', withSubscriptionLifecycleState(updated));
     }
     return updated as Record<string, unknown>;
   }
@@ -656,7 +656,7 @@ export class SsoWorker extends WorkerEntrypoint<Env> {
     const { fulfillSubscriptionPayment } = await import('./lib/subscription-payment');
     const result = await fulfillSubscriptionPayment(db(this.env), data);
     if (!result.already_fulfilled) publishSyncEvent(this.env.SYNC_QUEUE, this.ctx,
-      result.is_upgrade ? 'subscription.updated' : 'subscription.created', result.subscription);
+      result.is_upgrade ? 'subscription.updated' : 'subscription.created', withSubscriptionLifecycleState(result.subscription as Record<string, unknown>));
     return result;
   }
 
