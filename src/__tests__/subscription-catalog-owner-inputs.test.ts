@@ -151,9 +151,16 @@ describe('approved catalog owner inputs', () => {
           currency: catalog.currency.code, minorUnit: catalog.currency.minorUnit,
         } });
         expect(bundle.draft.features.some(grant => grant.type === 'numeric_limit' && grant.limit.kind === 'contract_required' && grant.enabled)).toBe(true);
+        // Negotiated contracts are invoiced offline: no grace, no payment retries, 30 days read-only.
+        expect(configuration.subscription_lifecycle).toMatchObject(inputsJson.negotiatedLifecycle);
+        expect(configuration.subscription_lifecycle).toMatchObject({ graceDurationMs: 0, readOnlyDurationMs: 30 * 24 * 60 * 60 * 1000, paymentRetryOffsetsMs: [] });
       }
     }
     expect([...inputs.selfServeStartingAt.keys()].sort()).toEqual(['brd:7:2', 'brd:7:3', 'brd:8:2', 'brd:8:3', 'brd:9:2', 'brd:9:3']);
+  });
+  it('rejects negotiated lifecycle terms that expect online payment', () => {
+    expect(() => validateCatalogOwnerInputs({ ...inputsJson, negotiatedLifecycle: { ...inputsJson.negotiatedLifecycle, billing: undefined } }))
+      .toThrow(/negotiatedLifecycle/);
   });
   it('binds approved free entry: permanent Discover and Recruiter Free, 30-day trials', () => {
     for (const source of catalog.profiles.filter(profile => profile.price.amountMinor === 0)) {

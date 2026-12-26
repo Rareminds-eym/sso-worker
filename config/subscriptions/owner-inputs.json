@@ -15,6 +15,22 @@
     "suspensionApprovalRequired": false,
     "reactivationApprovalRequired": false
   },
+  "negotiatedLifecycle": {
+    "id": "133702b1-8a91-4a17-b1a4-0823bb090f5a",
+    "version": 1,
+    "billing": "not_applicable",
+    "graceDurationMs": 0,
+    "graceAccess": "read_only",
+    "expiredAccess": "read_only",
+    "readOnlyDurationMs": 2592000000,
+    "cancellationAccess": "read_only",
+    "immediateDowngradeAllowed": false,
+    "paymentFailureRestrictedMs": null,
+    "paymentFailureAfterAccess": null,
+    "paymentRetryOffsetsMs": [],
+    "suspensionApprovalRequired": false,
+    "reactivationApprovalRequired": false
+  },
   "upgradePaths": {
     "brd:6:1": ["brd:6:2", "brd:6:3", "brd:6:4"],
     "brd:6:2": ["brd:6:3", "brd:6:4"],
