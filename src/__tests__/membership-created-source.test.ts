@@ -125,15 +125,15 @@ describe("membership.created producers other than acceptInvite carry no `source`
             queryOne: vi.fn(async () => ({ is_email_verified: false })),
             mutate: vi.fn(async () => ({})),
             update: vi.fn(async () => undefined),
-            rpc: vi.fn(async (fn: string) => fn === "signup_member"
+            rpc: vi.fn(async (fn: string) => fn === "signup_with_subscription_entry"
                 ? { user_id: "user-signup-1", org_id: ORG, membership_id: "m1" }
-                : { roles: ["college_educator"], products: [], membership_status: "active" }),
+                : { roles: ["learner"], products: [], membership_status: "active" }),
         };
         const { env } = envWith();
         const { ctx, flush } = ctxCollector();
 
         const result = await performSignupMember(env, ctx, {
-            email: "edu@example.com", password: "Str0ng-Passw0rd!", role: "college_educator", org_id: ORG,
+            email: "edu@example.com", password: "Str0ng-Passw0rd!", role: "learner",
         } as never);
         await flush();
 
@@ -141,7 +141,7 @@ describe("membership.created producers other than acceptInvite carry no `source`
         const membership = published.find((event) => event.type === "membership.created");
         expect(membership).toBeDefined();
         expect(membership!.payload).not.toHaveProperty("source");
-        expect(membership!.payload).toEqual(fixtures.signupMember);
+        expect(membership!.payload).toEqual({ ...fixtures.signupMember, roles: ["learner"] });
     });
 
     it("bulk import payload literal (bulk-import-handlers.ts:302) has no source key", () => {
