@@ -52,10 +52,10 @@ There are no new browser/HTTP wallet mutation routes. Calling services authentic
 
 | File | Purpose |
 | --- | --- |
-| [Wallet schema](../supabase/migrations/20270417000009_generic_ai_wallet.sql) | Reserved balances, product settings, funding policies, operations, allocations and invocation evidence |
-| [Wallet functions](../supabase/migrations/20270417000010_generic_ai_wallet_functions.sql) | Grant, snapshot, reservation, lifecycle, recovery and settlement |
-| [Legacy transfer](../supabase/migrations/20270417000011_generic_ai_wallet_legacy_transfer.sql) | Audited transfer and duplicate-allowance protection |
-| [Balance snapshot](../supabase/migrations/20270417000012_ai_wallet_balance_snapshot.sql) | Service-only display reads without starter grants or legacy mutation |
+| [Wallet schema](../supabase/migrations/20261226053611_generic_ai_wallet.sql) | Reserved balances, product settings, funding policies, operations, allocations and invocation evidence |
+| [Wallet functions](../supabase/migrations/20261226053617_generic_ai_wallet_functions.sql) | Grant, snapshot, reservation, lifecycle, recovery and settlement |
+| [Legacy transfer](../supabase/migrations/20261226053623_generic_ai_wallet_legacy_transfer.sql) | Audited transfer and duplicate-allowance protection |
+| [Balance snapshot](../supabase/migrations/20261226053629_ai_wallet_balance_snapshot.sql) | Service-only display reads without starter grants or legacy mutation |
 | [Local seed](../scripts/seed-local-ai-credits.mjs) | Local Docker migration and one-time starter initialization |
 | [RPC validation](../src/lib/ai-credits.ts) | Generic inputs, decimal validation and typed responses |
 | [Worker entrypoint](../src/index.ts) | Five service-binding methods |

@@ -35,14 +35,14 @@ let created=false;
 try {
   docker(['createdb','-U','postgres','--template=template0',database]); created=true;
   sql('CREATE TABLE users(id uuid PRIMARY KEY); CREATE TABLE products(id uuid PRIMARY KEY,code text UNIQUE);');
-  for(const name of ['20270417000001_ai_credit_schema.sql','20270417000002_ai_credit_functions.sql',
-    '20270417000003_career_balance_product_id.sql','20270417000004_credit_hardening.sql',
-    '20270417000005_credit_canonical_product.sql','20270417000006_credit_pending_admission.sql',
-    '20270417000007_credit_cancelled_recovery.sql','20270417000008_credit_policy_terms_immutable.sql',
-    '20270417000009_generic_ai_wallet.sql','20270417000010_generic_ai_wallet_functions.sql',
-    '20270417000011_generic_ai_wallet_legacy_transfer.sql','20270417000012_ai_wallet_balance_snapshot.sql','20270417000013_ai_wallet_execution_billing.sql',
-    '20270417000014_skillpassport_shared_ai_funding.sql','20270417000015_retire_ai_balance_cache_sync.sql',
-    '20270417000016_archive_retired_credit_display.sql']) {
+  for(const name of ['20261226053507_ai_credit_schema.sql','20261226053526_ai_credit_functions.sql',
+    '20261226053532_career_balance_product_id.sql','20261226053540_credit_hardening.sql',
+    '20261226053547_credit_canonical_product.sql','20261226053553_credit_pending_admission.sql',
+    '20261226053559_credit_cancelled_recovery.sql','20261226053605_credit_policy_terms_immutable.sql',
+    '20261226053611_generic_ai_wallet.sql','20261226053617_generic_ai_wallet_functions.sql',
+    '20261226053623_generic_ai_wallet_legacy_transfer.sql','20261226053629_ai_wallet_balance_snapshot.sql','20261226053636_ai_wallet_execution_billing.sql',
+    '20261226053642_skillpassport_shared_ai_funding.sql','20261226053648_retire_ai_balance_cache_sync.sql',
+    '20261226053655_archive_retired_credit_display.sql']) {
     sql(readFileSync(new URL(`supabase/migrations/${name}`,root),'utf8'));
   }
   sql(`INSERT INTO users VALUES('${user}'); INSERT INTO products VALUES('${product}','synthetic-platform');
