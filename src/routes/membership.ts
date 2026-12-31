@@ -1,6 +1,15 @@
+import { PLATFORM_ORG_ID } from "../lib/constants";
 import { db } from "../lib/db";
 import { hashPassword } from "../lib/hash";
 import type { Env } from "../types";
+import { PLATFORM_ROLE_NAMES } from "./permissions";
+
+/** Platform staff roles exist only in the platform organization. */
+function assertPlatformRoleScope(role: string, orgId: string): void {
+	if ((PLATFORM_ROLE_NAMES as readonly string[]).includes(role) && orgId !== PLATFORM_ORG_ID) {
+		throw new Error("Platform roles can only be assigned in the platform organization");
+	}
+}
 
 /**
  * Create member (admin-initiated user creation via RPC)
@@ -19,7 +28,7 @@ export async function performCreateMember(
 	if (!data.email || !data.password || !data.role || !data.org_id) {
 		throw new Error("email, password, role, and org_id are required");
 	}
-
+	assertPlatformRoleScope(data.role, data.org_id);
 	const email = data.email.toLowerCase().trim();
 	const password_hash = await hashPassword(data.password);
 	const database = db(env);
@@ -191,6 +200,16 @@ export async function performAssignMembershipRole(
 		throw new Error("membership_id and role_id are required");
 	}
 	const database = db(env);
+	const [membership, roleRow] = await Promise.all([
+		database.queryOne<{ user_id: string; org_id: string }>(
+			`memberships?id=eq.${encodeURIComponent(data.membership_id)}&select=user_id,org_id`,
+		),
+		database.queryOne<{ name: string }>(
+			`roles?id=eq.${encodeURIComponent(data.role_id)}&select=name`,
+		),
+	]);
+	if (!membership || !roleRow) throw new Error("Membership or role not found");
+	assertPlatformRoleScope(roleRow.name, membership.org_id);
 	const existing = await database.query<{ id: string }>(
 		`membership_roles?membership_id=eq.${encodeURIComponent(data.membership_id)}&role_id=eq.${encodeURIComponent(data.role_id)}&select=id`,
 	);
@@ -201,15 +220,7 @@ export async function performAssignMembershipRole(
 	});
 
 	try {
-		const [membership, roleRow] = await Promise.all([
-			database.queryOne<{ user_id: string; org_id: string }>(
-				`memberships?id=eq.${encodeURIComponent(data.membership_id)}&select=user_id,org_id`,
-			),
-			database.queryOne<{ name: string }>(
-				`roles?id=eq.${encodeURIComponent(data.role_id)}&select=name`,
-			),
-		]);
-		if (membership && roleRow && env.SYNC_QUEUE) {
+		if (env.SYNC_QUEUE) {
 			await env.SYNC_QUEUE.send({
 				type: "membership.role_changed",
 				payload: {
