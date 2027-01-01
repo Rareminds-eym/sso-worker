@@ -14,6 +14,8 @@ export interface CatalogOwnerInputs {
   readonly trialLearnerCapacities: ReadonlyMap<string, number>;
   readonly freeLifecycle: Omit<LifecyclePolicy, 'productId' | 'graceDurationMs' | 'graceAccess' | 'expiredAccess' | 'readOnlyDurationMs'>;
   readonly paidLifecycle: Readonly<Record<string, unknown>>;
+  /** Negotiated (contact_sales) contracts: invoiced offline, so no payment retries. */
+  readonly negotiatedLifecycle: Readonly<Record<string, unknown>>;
   readonly upgradePaths: ReadonlyMap<string, readonly string[]>;
   readonly monthlyTimePolicy: ReturnType<typeof validateCreditTimePolicies>[number];
   readonly audiences: ReadonlyMap<string, { subjectKind: 'user' | 'organization'; businessType: 'b2b' | 'b2c'; managerRoles: readonly string[]; memberRoles: readonly string[] }>;
@@ -53,7 +55,7 @@ export function validateFreeEntryTerms(value: unknown, path: string): FreeEntryT
 
 export function validateCatalogOwnerInputs(value: unknown): CatalogOwnerInputs {
   const input = record(value, 'ownerInputs', ['schemaVersion', 'source', 'quoteValidityMs', 'monthlyTimePolicy', 'audiences', 'managedLearnerRoles',
-    'managerOperations', 'memberOperations', 'unboundOperations', 'freeEntry', 'freeLifecycle', 'paidLifecycle', 'upgradePaths', 'trialLearnerCapacities', 'selfServeStartingAt', 'presentationBadges', 'legacyReplacements', 'contactUnlockTariff', 'jobBoostTariff']);
+    'managerOperations', 'memberOperations', 'unboundOperations', 'freeEntry', 'freeLifecycle', 'paidLifecycle', 'negotiatedLifecycle', 'upgradePaths', 'trialLearnerCapacities', 'selfServeStartingAt', 'presentationBadges', 'legacyReplacements', 'contactUnlockTariff', 'jobBoostTariff']);
   if (input.schemaVersion !== 1) invalid('ownerInputs', 'unsupported schema version');
   text(input.source, 'ownerInputs.source');
   const quoteValidityMs = integer(input.quoteValidityMs, 'ownerInputs.quoteValidityMs', 1);
@@ -69,6 +71,10 @@ export function validateCatalogOwnerInputs(value: unknown): CatalogOwnerInputs {
   const paidLifecycle = record(input.paidLifecycle, 'ownerInputs.paidLifecycle', ['id', 'version', 'cancellationAccess',
     'immediateDowngradeAllowed', 'paymentFailureRestrictedMs', 'paymentFailureAfterAccess', 'paymentRetryOffsetsMs',
     'suspensionApprovalRequired', 'reactivationApprovalRequired']);
+  const negotiatedLifecycle = record(input.negotiatedLifecycle, 'ownerInputs.negotiatedLifecycle', ['id', 'version', 'billing',
+    'graceDurationMs', 'graceAccess', 'expiredAccess', 'readOnlyDurationMs', 'cancellationAccess', 'immediateDowngradeAllowed',
+    'paymentFailureRestrictedMs', 'paymentFailureAfterAccess', 'paymentRetryOffsetsMs', 'suspensionApprovalRequired', 'reactivationApprovalRequired']);
+  if (negotiatedLifecycle.billing !== 'not_applicable') invalid('ownerInputs.negotiatedLifecycle', 'negotiated contracts are invoiced offline');
   const paths = record(input.upgradePaths, 'ownerInputs.upgradePaths', input.upgradePaths && typeof input.upgradePaths === 'object' ? Object.keys(input.upgradePaths) : []);
   const upgradePaths = new Map(Object.entries(paths).map(([from, raw]) => {
     const targets = roles(raw, `ownerInputs.upgradePaths.${from}`);
@@ -140,7 +146,7 @@ export function validateCatalogOwnerInputs(value: unknown): CatalogOwnerInputs {
       billing: 'not_applicable' as const, cancellationAccess, immediateDowngradeAllowed: false,
       paymentFailureRestrictedMs: null, paymentFailureAfterAccess: null, paymentRetryOffsetsMs: Object.freeze([]),
       suspensionApprovalRequired: freeLifecycle.suspensionApprovalRequired, reactivationApprovalRequired: freeLifecycle.reactivationApprovalRequired }),
-    paidLifecycle: Object.freeze({ ...paidLifecycle }), upgradePaths,
+    paidLifecycle: Object.freeze({ ...paidLifecycle }), negotiatedLifecycle: Object.freeze({ ...negotiatedLifecycle }), upgradePaths,
     monthlyTimePolicy, presentationBadges, legacyReplacements, audiences, managedLearnerRoles: roles(input.managedLearnerRoles, 'ownerInputs.managedLearnerRoles'),
     managerOperations, memberOperations, freeEntry, selfServeStartingAt
   });
@@ -255,7 +261,9 @@ export function resolveCatalogOwnerContract(source: BrdCatalogProfile, saved: Sa
   });
   const lifecycle = entryTerms || selfService ? validateSubscriptionLifecyclePolicy({ ...(entryTerms ? inputs.freeLifecycle : inputs.paidLifecycle), productId: plan.productId,
     graceDurationMs: retention.graceDays * 24 * 60 * 60 * 1000, graceAccess: 'read_only', expiredAccess: 'read_only',
-    readOnlyDurationMs: retention.readOnlyDays * 24 * 60 * 60 * 1000 }) : undefined;
+    readOnlyDurationMs: retention.readOnlyDays * 24 * 60 * 60 * 1000 })
+    : draft.purchaseMode === 'contact_sales' ? validateSubscriptionLifecyclePolicy({ ...inputs.negotiatedLifecycle, productId: plan.productId })
+      : undefined;
   const configuration: Record<string, unknown> = {
     ...proposed,
     subscription_credit_authoring: { ...creditAuthoring, timePolicies: [inputs.monthlyTimePolicy] },
