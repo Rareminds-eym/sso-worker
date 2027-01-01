@@ -10,7 +10,7 @@ import type { SyncEvent } from '../lib/sync-queue';
 const id = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const user = id(1), subscription = id(2), plan = id(3), revision = id(4), product = id(5), organization = id(6);
 const row = () => ({ id: subscription, user_id: user, plan_id: plan, plan_revision_id: revision,
-  product_id: product, status: 'active', is_organization_subscription: false, lifecycle_state: { version: 1 } });
+  product_id: product, status: 'active', is_organization_subscription: false, lifecycle_version: 1 });
 const database = () => ({ query: vi.fn(), queryOne: vi.fn(), rpc: vi.fn() }) satisfies Pick<DbClient, 'query' | 'queryOne' | 'rpc'>;
 const queue = {} as Queue<SyncEvent>, ctx = executionContext();
 beforeEach(() => {

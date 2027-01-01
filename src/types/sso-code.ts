@@ -32,6 +32,7 @@ export interface LteUserClaims {
   org_id: string;
   roles: string[];
   products: string[];
+  permissions?: string[];
   membership_status: AccessTokenPayload["membership_status"];
   is_email_verified: boolean;
   user_metadata: Record<string, unknown>;

@@ -17,7 +17,7 @@ function fixture(operation: 'cancel' | 'upgrade' | 'payment_failed' | 'suspend' 
     publishedRevisions: new Map([[state.revisionId, state], [target.revisionId, target]]), revisionChanges: [{ fromRevisionId: state.revisionId, toRevisionId: target.revisionId, operation: 'upgrade' }] };
   const request = { operation, subscriptionId: state.id, subject, expectedVersion: state.version, expectedRevisionId: state.revisionId, reason: 'Synthetic authorized request', ...(operation === 'upgrade' ? { quoteId: quote.id, settlementId: settlement.id } : {}) };
   const row: Record<string, unknown> = { id: state.id, user_id: id(12), organization_id: subject.id, is_organization_subscription:true, product_id:state.productId, metadata:{subscription_execution:{audience:'synthetic',subscriptionEndsAt:4000}},plan_id: state.planId, plan_revision_id: state.revisionId, status: state.status, auto_renew: state.renewalEnabled,
-    subscription_start_date: iso(state.periodStartsAt), subscription_end_date: state.periodEndsAt === null ? null : iso(state.periodEndsAt), cancelled_at: null, lifecycle_state: structuredClone(state), lifecycle_policy: structuredClone(policy), lifecycle_activated_at: iso(500) };
+    subscription_start_date: iso(state.periodStartsAt), subscription_end_date: state.periodEndsAt === null ? null : iso(state.periodEndsAt), cancelled_at: null, lifecycle_version: state.version, trial_ends_at: null, payment_failed_at: null, scheduled_change: null, downgraded_at: null, validity: null, lifecycle_policy: structuredClone(policy), lifecycle_activated_at: iso(500) };
   const pub = (planId: string, revisionId: string) => ({ plan_id: planId, revision_id: revisionId, canonical_plan: { id: planId, code: `pln_${planId.replaceAll('-', '')}`, productId: state.productId, audiences: ['synthetic'], configuration: {
     subscription_authoring: { schemaVersion: 1, currencies: [{ code: quote.currency, minorUnit: 2 }] }, subscription_lifecycle: structuredClone(policy), subscription_revision_changes: structuredClone(context.revisionChanges),
   } } });
@@ -26,7 +26,7 @@ function fixture(operation: 'cancel' | 'upgrade' | 'payment_failed' | 'suspend' 
     metadata: { subscription_lifecycle: { productId: state.productId, quote: structuredClone(quote), settlement: structuredClone(settlement), currencyMinorUnit: 2 } }, updated_at: iso(settlement.recordedAt) };
   const stored: Record<string, unknown>[] = [];
   const query = vi.fn(async (path: string): Promise<unknown[]> => {
-    if (path.startsWith('subscription_lifecycle_operations?')) return structuredClone(stored);
+    if (path.startsWith('subscription_operations?')) return structuredClone(stored).map(command => ({ command }));
     if (path.startsWith('subscriptions?')) return [structuredClone(row)];
     if (path.startsWith('subscription_plan_publication_events?')) return structuredClone(publications.filter(value => path.includes(`plan_id=eq.${value.plan_id}`) && path.includes(`revision_id=eq.${value.revision_id}`)));
     if (path.startsWith('transactions?')) return [structuredClone(tx)];
@@ -48,7 +48,7 @@ function fixture(operation: 'cancel' | 'upgrade' | 'payment_failed' | 'suspend' 
 describe('subscription lifecycle persistence boundary (isolated transport, no SQL execution)', () => {
   function delayed() {
     const f=fixture('upgrade');f.state.periodEndsAt=20000;f.quote.periodEndsAt=20000;f.quote.validUntil=11000;f.settlement.recordedAt=4000;f.context.now=12000;
-    f.row.lifecycle_state=structuredClone(f.state);f.row.subscription_end_date=iso(20000);f.row.metadata={subscription_execution:{audience:'synthetic',subscriptionEndsAt:40000}};
+    f.row.subscription_end_date=iso(20000);f.row.metadata={subscription_execution:{audience:'synthetic',subscriptionEndsAt:40000}};
     f.tx.metadata={subscription_lifecycle:{productId:f.state.productId,quote:structuredClone(f.quote),settlement:structuredClone(f.settlement),currencyMinorUnit:2}};f.tx.updated_at=iso(4000);
     const captured:Record<string,unknown>={event_id:'a'.repeat(64),quote_id:f.quote.id,provider_payment_id:'pay_synthetic',provider_order_id:'order_synthetic',captured_at_ms:4000,payment_created_at_ms:3000,amount_minor:2500,currency:'TST'};
     const commercial:Record<string,unknown>={id:f.quote.id,actorId:f.context.actorId,subscriptionId:f.state.id,productId:f.state.productId,subject:f.state.subject,audience:'synthetic',stateVersion:f.state.version,expectedRevisionId:f.state.revisionId,
@@ -56,9 +56,9 @@ describe('subscription lifecycle persistence boundary (isolated transport, no SQ
     const paid:Record<string,unknown>={id:f.settlement.id,quote_id:f.quote.id,subscription_id:f.state.id,product_id:f.state.productId,subject:f.state.subject,purpose:'upgrade',amount_minor:2500,currency:'TST',provider_payment_id:'pay_synthetic',settled_at:iso(4000)};
     const original=f.query.getMockImplementation()!;
     f.query.mockImplementation(async path=>{
-      if(path.startsWith('subscription_commerce_captures?'))return [structuredClone(captured)];
-      if(path.startsWith('subscription_commerce_quotes?'))return [{quote:structuredClone(commercial),provider_order_id:'order_synthetic'}];
-      if(path.startsWith('subscription_commerce_settlements?'))return [structuredClone(paid)];
+      if(path.startsWith('subscription_operations?')&&path.includes('kind=eq.subscription_commerce_captures'))return [{command:structuredClone(captured)}];
+      if(path.startsWith('subscription_operations?')&&path.includes('kind=eq.subscription_commerce_quotes'))return [{command:{quote:structuredClone(commercial),provider_order_id:'order_synthetic',id:f.quote.id}}];
+      if(path.startsWith('subscription_operations?')&&path.includes('kind=eq.subscription_commerce_settlements'))return [{command:structuredClone(paid)}];
       return original(path);
     });
     f.rpc.mockImplementation(async(_fn,args)=>{const identity=args!.p_identity;const receipt={operationId:id(20),decision:structuredClone(args!.p_decision),committedAt:iso(12001)};f.stored.push({identity:structuredClone(identity),receipt});return structuredClone(receipt);});
@@ -95,7 +95,7 @@ describe('subscription lifecycle persistence boundary (isolated transport, no SQ
   function retain(f: ReturnType<typeof fixture>, downgradedAt: number | null = 800) {
     Object.assign(f.policy, { graceAccess: 'read_only', expiredAccess: 'read_only', readOnlyDurationMs: 900 });
     f.state.downgradedAt = downgradedAt;
-    f.row.lifecycle_state = structuredClone(f.state); f.row.lifecycle_policy = structuredClone(f.policy);
+    f.row.downgraded_at = downgradedAt === null ? null : iso(downgradedAt); f.row.lifecycle_policy = structuredClone(f.policy);
     f.publications.forEach(p => { p.canonical_plan.configuration.subscription_lifecycle = structuredClone(f.policy); });
     return f;
   }
@@ -112,7 +112,7 @@ describe('subscription lifecycle persistence boundary (isolated transport, no SQ
   it('preserves the exact downgrade marker in commit and authenticated replay', async () => {
     const f = retain(fixture()); const original = await f.commit();
     expect(original.decision.next.downgradedAt).toBe(800);
-    f.row.lifecycle_state = { ...f.state, version: 99 }; f.context.now = 10000;
+    f.row.lifecycle_version = 99; f.context.now = 10000;
     expect(await f.commit()).toEqual(original);
     expect(await readSubscriptionLifecycleReplay(f.database, id(20), f.request, f.context.actorId, f.state.subject, f.state.productId, new Set(['cancel']))).toEqual(original);
     expect(f.rpc).toHaveBeenCalledTimes(1);
@@ -141,20 +141,20 @@ describe('subscription lifecycle persistence boundary (isolated transport, no SQ
   });
   it('compares replay before reading newer state and returns exact original receipt after quote expiry', async () => {
     const f = fixture('upgrade'); const original = await f.commit();
-    f.context.now = 10000; f.row.lifecycle_state = { ...f.state, version: 9 }; f.query.mockClear();
+    f.context.now = 10000; f.row.lifecycle_version = 9; f.query.mockClear();
     expect(await f.commit()).toEqual(original);
     expect(f.rpc).toHaveBeenCalledTimes(1);
     expect(f.query.mock.calls).toHaveLength(1);
   });
   it('accepts JSON object key order changes without changing replay identity', async () => {
     const f = fixture(); const original = await f.commit();
-    f.row.lifecycle_state = null;
+    f.row.lifecycle_version = null;
     const reordered = Object.fromEntries(Object.entries(f.request).reverse());
     expect(await commitSubscriptionLifecycle(f.database, id(20), f.state, reordered, f.policy, f.context)).toEqual(original);
   });
   it('loads original replay before expired payment lookup or newer state', async () => {
     const f = fixture('upgrade'); const original = await f.commit();
-    f.row.lifecycle_state = { ...f.state, version: 9 }; f.tx.metadata = {}; f.query.mockClear();
+    f.row.lifecycle_version = 9; f.tx.metadata = {}; f.query.mockClear();
     expect(await readSubscriptionLifecycleReplay(f.database,id(20),f.request,f.context.actorId,f.state.subject,f.state.productId,new Set(['upgrade']))).toEqual(original);
     expect(f.query.mock.calls.some(([path]) => path.startsWith('transactions?') || path.startsWith('subscriptions?'))).toBe(false);
   });
@@ -170,12 +170,12 @@ describe('subscription lifecycle persistence boundary (isolated transport, no SQ
     if (field === 'product') product=id(30);
     if (field === 'request') f.request.reason='Altered replay';
     if (field === 'permission') permissions.clear();
-    if (field === 'direction') f.publications[0].canonical_plan.configuration.subscription_revision_changes=[];
+    if (field === 'direction') f.publications.forEach(p => { p.canonical_plan.configuration.subscription_revision_changes=[]; });
     if (field === 'receipt') (f.stored[0].receipt as {decision:{next:{version:number}}}).decision.next.version++;
     await expect(readSubscriptionLifecycleReplay(f.database,id(20),f.request,actor,owner,product,permissions)).rejects.toThrow();
   });
   it('reads valid expired state after a nonzero grace period', async () => {
-    const f=fixture(); f.row.status='expired'; f.row.lifecycle_state={...f.state,status:'expired'};
+    const f=fixture(); f.row.status='expired';
     expect((await readSubscriptionLifecycle(f.database,f.state.id,f.state.productId,f.state.subject)).state.status).toBe('expired');
   });
   it('loads genuine payment evidence independently for server context construction', async () => {
@@ -205,7 +205,7 @@ describe('subscription lifecycle persistence boundary (isolated transport, no SQ
     expect((await f.commit()).decision.audit.at).toBe(999);
   });
   it.each(['state','policy','activated'] as const)('rejects missing explicit initialization %s', async key => {
-    const f = fixture(); f.row[key === 'state' ? 'lifecycle_state' : key === 'policy' ? 'lifecycle_policy' : 'lifecycle_activated_at'] = null;
+    const f = fixture(); f.row[key === 'state' ? 'lifecycle_version' : key === 'policy' ? 'lifecycle_policy' : 'lifecycle_activated_at'] = null;
     await expect(f.commit()).rejects.toThrow('not initialized'); expect(f.rpc).not.toHaveBeenCalled();
   });
   const drifts: [string, (f: ReturnType<typeof fixture>) => void][] = [
@@ -217,7 +217,7 @@ describe('subscription lifecycle persistence boundary (isolated transport, no SQ
     ['plan', f => { f.row.plan_id = id(30); }], ['revision', f => { f.row.plan_revision_id = id(30); }],
     ['status', f => { f.row.status = 'expired'; }], ['renewal', f => { f.row.auto_renew = false; }],
     ['period', f => { f.row.subscription_end_date = iso(2001); }], ['event', f => { f.row.cancelled_at = iso(900); }],
-    ['stored version', f => { f.row.lifecycle_state = { ...f.state, version: 1 }; }],
+    ['stored version', f => { f.row.lifecycle_version = 1; }],
     ['stored policy', f => { f.row.lifecycle_policy = { ...f.policy, version: 2 }; }],
     ['publication', f => { f.publications.length = 0; }],
     ['publication product', f => { f.publications[0].canonical_plan.productId = id(30); }],
@@ -250,26 +250,26 @@ describe('subscription lifecycle persistence boundary (isolated transport, no SQ
   it('rejects fabricated invoice despite an engine-valid context', async () => {
     const f = fixture('upgrade'); f.settlement.kind = 'approved_invoice'; f.settlement.validUntil = 1100;
     expect(decideSubscriptionLifecycle(f.state, f.request, f.policy, f.context).next.status).toBe('active');
-    await expect(f.commit()).rejects.toThrow('invoice owner is unavailable'); expect(f.rpc).not.toHaveBeenCalled();
+    await expect(f.commit()).rejects.toThrow('Verified payment settlement evidence required'); expect(f.rpc).not.toHaveBeenCalled();
   });
-  it('rejects fabricated manual approval despite an engine-valid context', async () => {
+  it('ignores a fabricated manual approval and commits the suspend', async () => {
     const f = fixture('suspend'); const approval = { id: id(40), subscriptionId: f.state.id, subject: f.state.subject, stateVersion: f.state.version, operation: 'suspend' as const, actorId: f.context.actorId, validUntil: 1100 };
     Object.assign(f.request, { approvalId: approval.id }); f.context.approvals = new Map([[approval.id, approval]]);
     expect(decideSubscriptionLifecycle(f.state, f.request, f.policy, f.context).next.status).toBe('paused');
-    await expect(f.commit()).rejects.toThrow('approval owner is unavailable'); expect(f.rpc).not.toHaveBeenCalled();
+    expect((await f.commit()).decision.next.status).toBe('paused'); expect(f.rpc).toHaveBeenCalledTimes(1);
   });
   it('uses explicit policy without inventing approval when approval is not required', async () => {
     const f = fixture('suspend'); f.policy.suspensionApprovalRequired = false;
     f.row.lifecycle_policy = structuredClone(f.policy); f.publications.forEach(p => { p.canonical_plan.configuration.subscription_lifecycle = structuredClone(f.policy); });
     expect((await f.commit()).decision.next.status).toBe('paused');
   });
-  it('persists emitted retry instants rather than delivering effects in this boundary', async () => {
-    const f = fixture('payment_failed'); expect((await f.commit()).decision.retryAt).toEqual([1025, 1050]); expect(f.rpc).toHaveBeenCalledTimes(1);
+  it('persists an empty retry schedule rather than delivering effects in this boundary', async () => {
+    const f = fixture('payment_failed'); expect((await f.commit()).decision).not.toHaveProperty('retryAt'); expect(f.rpc).toHaveBeenCalledTimes(1);
   });
   it('surfaces an uncertain commit once without automatic retry or reread', async () => {
     const f = fixture(); f.rpc.mockRejectedValue(new Error('Isolated timeout after possible commit'));
     await expect(f.commit()).rejects.toThrow('possible commit'); expect(f.rpc).toHaveBeenCalledTimes(1);
-    expect(f.query.mock.calls.filter(([path]) => path.startsWith('subscription_lifecycle_operations?'))).toHaveLength(1);
+    expect(f.query.mock.calls.filter(([path]) => path.startsWith('subscription_operations?') && path.includes('kind=eq.subscription_lifecycle_operations'))).toHaveLength(1);
   });
   it.each(['operation','decision','timestamp'] as const)('rejects returned receipt %s tampering', async key => {
     const f = fixture();

@@ -3,7 +3,7 @@ import { errors } from 'jose';
 import type { Env } from '../../types';
 import { db } from '../db';
 import { verifyAccessToken } from '../jwt';
-import { readSubscriptionLifecycle, commitSubscriptionLifecycle, readSubscriptionLifecyclePayment, readSubscriptionLifecycleReplay } from './lifecycle-persistence';
+import { readPublicationRows, readRevisionLineage, readSubscriptionLifecycleRows, subscriptionLifecycleFrom, verifyLifecyclePublication, commitSubscriptionLifecycle, readSubscriptionLifecyclePayment, readSubscriptionLifecycleReplay } from './lifecycle-persistence';
 import { evaluateSubscriptionAccess, type LifecycleCapture, type LifecycleQuote, type LifecycleSettlement, type LifecycleApproval } from './lifecycle';
 import { preparePublishedIncludedCreditOccurrence } from './publication';
 import { validatePlanAuthoringSnapshot } from './authoring-context';
@@ -11,8 +11,10 @@ import { createPlanAuthoringRegistry } from './authoring';
 import { readPlanRevisionBundle } from './revision-bundle';
 import { validateCreditAuthoringContext } from './credit-authoring-context';
 import { array, choice, integer, invalid, record, text, uuid, databaseUuid } from './validation';
-import { readRefundCancellation, readSubscriptionCommerceFreeze, readSettledRetake, executeSubscriptionCommerce as executeCommerce } from './commerce-persistence';
+import { commerceFreezeFrom, readCommerceFreezeRows, readRefundCancellationRows, refundCancellationFrom, readSettledRetake, executeSubscriptionCommerce as executeCommerce } from './commerce-persistence';
 import { parseCommerceRequest } from './commerce';
+import { evidenceRows } from './operations-read';
+import { buildOperationRoles } from './operation-roles';
 import { prepareIncludedCreditRefresh } from './credit-occurrences';
 
 export class SubscriptionExecutionDenied extends Error {}
@@ -24,7 +26,7 @@ export async function executeSubscriptionCommerce(env: Env, token: unknown, prod
   const request = parseCommerceRequest(input), product = uuid(productId, 'commerce.productId');
   if (request.kind !== 'activate' && !env.PAYMENT_WORKER) throw new Error('Subscription payment owner unavailable');
   if (request.expectedVersion !== 0) {
-    const context = await readSubscriptionExecution(env, token, request.subscriptionId, product, `commerce_${request.kind === 'checkout' ? 'order' : request.kind}`);
+    const context = await readSubscriptionExecution(env, token, request.subscriptionId, product, `commerce_${request.kind === 'checkout' || request.kind === 'void_order' ? 'order' : request.kind}`);
     // Refund confirmation reads provider evidence for billing reconciliation after access revocation.
     if ((context.refundedCancellation || context.commerceFrozen) && request.kind !== 'refund_confirm') throw new SubscriptionExecutionDenied();
     const receipt = await executeCommerce(context.database, env.PAYMENT_WORKER,
@@ -87,8 +89,22 @@ function equal(left: unknown, right: unknown): boolean {
   return Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => Object.hasOwn(b, k) && equal(a[k], b[k]));
 }
 
+/**
+ * Reads run in parallel, but each result is used (and each failure surfaces) at the point the
+ * sequential checks reach it, so a request gets the same answer as when the reads ran in turn.
+ */
+export function take<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === 'rejected') throw result.reason;
+  return result.value;
+}
+
 /** Signed identity plus live canonical membership; no caller-supplied roles or actor. */
 export async function readSubscriptionActor(env: Env, token: unknown) {
+  return readLiveActor(await verifySubscriptionActorToken(env, token));
+}
+
+/** Local token checks only (no IO). */
+export async function verifySubscriptionActorToken(env: Env, token: unknown) {
   if (typeof token !== 'string' || !token) throw new SubscriptionExecutionDenied();
   let claims;
   try { claims = await verifyAccessToken(token, env); }
@@ -96,12 +112,20 @@ export async function readSubscriptionActor(env: Env, token: unknown) {
   if (!('exp' in claims) || typeof claims.exp !== 'number' || claims.exp <= Date.now() / 1000
     || claims.membership_status !== 'active' || claims.is_email_verified !== true) throw new SubscriptionExecutionDenied();
   const actorId = uuid(claims.sub, 'actor'), orgId = databaseUuid(claims.org_id, 'actor.organization');
-  const database = db(env);
-  const users = await database.query<Record<string, unknown>>(
-    `users?select=id,is_blocked,is_email_verified,user_metadata&id=eq.${actorId}&limit=2`, undefined, 'json-array');
+  return { database: db(env), actorId, orgId };
+}
+
+/** The user row and live claims, read together. */
+export async function readLiveActor({ database, actorId, orgId }: Awaited<ReturnType<typeof verifySubscriptionActorToken>>) {
+  const [usersRead, claimsRead] = await Promise.allSettled([
+    database.query<Record<string, unknown>>(
+      `users?select=id,is_blocked,is_email_verified,user_metadata&id=eq.${actorId}&limit=2`, undefined, 'json-array'),
+    database.rpc('get_jwt_claims', { p_user_id: actorId, p_org_id: orgId }),
+  ]);
+  const users = take(usersRead);
   if (users.length !== 1 || users[0].id !== actorId || users[0].is_blocked !== false || users[0].is_email_verified !== true
     || (users[0].user_metadata !== null && object(users[0].user_metadata, 'actor.metadata').must_change_password === true)) throw new SubscriptionExecutionDenied();
-  const live = object(await database.rpc('get_jwt_claims', { p_user_id: actorId, p_org_id: orgId }), 'actor.claims');
+  const live = object(take(claimsRead), 'actor.claims');
   if (live.membership_status !== 'active') throw new SubscriptionExecutionDenied();
   const roles = array(live.roles, 'actor.roles').map(v => text(v, 'actor.role'));
   return { database, actorId, orgId, roles };
@@ -110,21 +134,75 @@ export async function readSubscriptionActor(env: Env, token: unknown) {
 /** Internal trusted application transport. Product and feature inventory come from the app owner. */
 export async function readSubscriptionExecution(env: Env, token: unknown, subscriptionId: unknown, productId: unknown,
   operation: string = 'read') {
-  const owner = await readSubscriptionActor(env, token), id = uuid(subscriptionId, 'subscription.id'), product = uuid(productId, 'product.id');
-  const rows = await owner.database.query<Record<string, unknown>>(
-    `subscriptions?select=id,user_id,organization_id,is_organization_subscription,product_id,metadata&id=eq.${id}&limit=2`, undefined, 'json-array');
-  if (rows.length !== 1 || rows[0].id !== id || rows[0].product_id !== product) throw new SubscriptionExecutionDenied();
+  const verified = await verifySubscriptionActorToken(env, token);
+  const owner = readLiveActor(verified);
+  // The subscription reads need only its id, so they start with the actor reads. An invalid id
+  // starts nothing here; the owner read below rejects it after the actor checks, as before.
+  let id: string | undefined;
+  try { id = uuid(subscriptionId, 'subscription.id'); } catch { id = undefined; }
+  const reads = id === undefined ? undefined : startSubscriptionReads(verified.database, id);
+  return readSubscriptionExecutionForOwner(await owner, subscriptionId, productId, operation, { reads });
+}
+
+export type SubscriptionReads = [PromiseSettledResult<Record<string, unknown>[]>, PromiseSettledResult<Record<string, unknown>[]>,
+  PromiseSettledResult<Record<string, unknown>[]>];
+/** Everything that needs only the subscription id: its row, refunds and refund freezes. Never rejects. */
+export function startSubscriptionReads(database: Awaited<ReturnType<typeof readSubscriptionActor>>['database'], id: string) {
+  return Promise.allSettled([readSubscriptionLifecycleRows(database, id), readRefundCancellationRows(database, id),
+    readCommerceFreezeRows(database, id)]) as Promise<SubscriptionReads>;
+}
+
+export type PublicationReads = [PromiseSettledResult<Record<string, unknown>[]>,
+  PromiseSettledResult<{ permission_key: string; role_id: { name: string } }[]>];
+/** Everything that needs only the plan revision: its publication event and role permissions. Never rejects. */
+export function startPublicationReads(database: Awaited<ReturnType<typeof readSubscriptionActor>>['database'],
+  revision: { planId: string; revisionId: string }) {
+  return Promise.allSettled([
+    readPublicationRows(database, revision),
+    database.query<{ permission_key: string; role_id: { name: string } }>(
+      'plan_role_permissions?select=permission_key,role_id(name)'
+      + `&plan_id=eq.${revision.planId}&revision_id=eq.${revision.revisionId}&limit=200`, undefined, 'json-array'),
+  ]) as Promise<PublicationReads>;
+}
+
+/**
+ * Reads a caller may start early. `publication` is used only if its plan revision matches the
+ * subscription row; otherwise the revision is read after the row checks, as without a prefetch.
+ */
+export interface SubscriptionPrefetch {
+  reads?: Promise<SubscriptionReads>;
+  publication?: { planId: string; revisionId: string; reads: Promise<PublicationReads> };
+}
+
+/**
+ * Same owner read with the actor already resolved for this request. Discovery
+ * lists many subscriptions for one actor; resolving the actor (token verify +
+ * live claims) once per list instead of once per row is the entire point —
+ * per-row authorization against the shared actor is unchanged.
+ */
+export async function readSubscriptionExecutionForOwner(
+  owner: Awaited<ReturnType<typeof readSubscriptionActor>>, subscriptionId: unknown, productId: unknown,
+  operation: string = 'read', prefetch: SubscriptionPrefetch = {}) {
+  const id = uuid(subscriptionId, 'subscription.id'), product = uuid(productId, 'product.id');
+  const [rowsRead, refundsRead, freezesRead] = await (prefetch.reads ?? startSubscriptionReads(owner.database, id));
+  // One full row serves both the owner check and the lifecycle checks (formerly two reads).
+  const rows = take(rowsRead);
+  if (!Array.isArray(rows) || rows.length !== 1 || rows[0].id !== id || rows[0].product_id !== product) throw new SubscriptionExecutionDenied();
   const row = rows[0];
   const subject = row.is_organization_subscription === true
     ? { kind: 'organization' as const, id: uuid(row.organization_id, 'subscription.organization') }
     : { kind: 'user' as const, id: uuid(row.user_id, 'subscription.user') };
   if ((subject.kind === 'user' && subject.id !== owner.actorId)
     || (subject.kind === 'organization' && subject.id !== owner.orgId)) throw new SubscriptionExecutionDenied();
-  const stored = await readSubscriptionLifecycle(owner.database, id, product, subject);
+  const lifecycle = subscriptionLifecycleFrom(rows, id, product, subject);
+  // The publication event and the role permissions need only the plan revision; read both together.
+  const early = prefetch.publication;
+  const [eventsRead, permissionsRead] = await (early && early.planId === lifecycle.state.planId && early.revisionId === lifecycle.state.revisionId
+    ? early.reads : startPublicationReads(owner.database, lifecycle.state));
+  const events = take(eventsRead) as Record<string, unknown>[];
+  const stored = verifyLifecyclePublication(lifecycle, events);
   const { state, policy } = stored;
-  const events = await owner.database.query<Record<string, unknown>>(
-    'subscription_plan_publication_events?select=plan_id,revision_id,canonical_plan'
-    + `&plan_id=eq.${state.planId}&revision_id=eq.${state.revisionId}&limit=2`, undefined, 'json-array');
+  // The same event, now checked against the execution terms (formerly read a second time).
   if (events.length !== 1 || events[0].plan_id !== state.planId || events[0].revision_id !== state.revisionId) throw new Error('Published subscription terms unavailable');
   const canonical = record(events[0].canonical_plan, 'publication', ['id', 'code', 'productId', 'audiences', 'configuration']);
   const snapshot = validatePlanAuthoringSnapshot({ id: canonical.id, plan_code: canonical.code, product_id: canonical.productId,
@@ -132,27 +210,40 @@ export async function readSubscriptionExecution(env: Env, token: unknown, subscr
   if (snapshot.context.plan.productId !== product || !equal(snapshot.configuration.subscription_lifecycle, policy)) throw new Error('Published lifecycle policy differs');
   const execution = record(snapshot.configuration.subscription_execution, 'execution', ['schemaVersion', 'operationRoles', 'recipientRoles', 'consumptionTariffs']);
   if (execution.schemaVersion !== 1) invalid('execution.schemaVersion', 'unsupported schema version');
-  const operationRoles = object(execution.operationRoles, 'execution.operationRoles');
+  // Phase D: enforcement source is plan_role_permissions (backfilled from the
+  // snapshot's operationRoles, reactivate implication materialized as rows).
+  // The snapshot field is still validated above for revision integrity; it no
+  // longer authorizes. Rows come from seed 20270401000000_seed_plan_role_permissions
+  // (existing revisions) and from publication (new revisions).
+  const permissionRows = take(permissionsRead);
+  if (permissionRows.length === 0) {
+    // A published revision with no rows is missing data, not a denial. Fail loudly and
+    // name it: this surfaced on QA as a runtime "hung" cancel with no usable error.
+    console.error(`[SUBSCRIPTION] plan_role_permissions missing for plan ${state.planId} revision ${state.revisionId}; apply seed 20270401000000_seed_plan_role_permissions.sql`);
+    throw new Error('Plan role permissions missing for published revision');
+  }
+  const operationRoles = buildOperationRoles(permissionRows);
   const allowed = array(operationRoles[operation], 'execution.operationRoles.operation').map(v => text(v, 'execution.role'));
-  if (!allowed.length || !owner.roles.some(role => allowed.includes(role))) throw new SubscriptionExecutionDenied();
   const binding = record(object(row.metadata, 'subscription.metadata').subscription_execution, 'subscription.execution', ['audience', 'subscriptionEndsAt']);
   const audience = text(binding.audience, 'subscription.audience'), subscriptionEndsAt = binding.subscriptionEndsAt === null ? null : integer(binding.subscriptionEndsAt, 'subscription.endsAt', 1);
   if (!snapshot.context.audiences.includes(audience) || (state.periodEndsAt === null ? subscriptionEndsAt !== null : subscriptionEndsAt === null || subscriptionEndsAt < state.periodEndsAt)) throw new Error('Subscription commercial binding differs');
-  const refundedCancellation = await readRefundCancellation(owner.database, id, product, subject);
-  const commerceFrozen = await readSubscriptionCommerceFreeze(owner.database, id, product, subject);
+  const isEducationalLearnerRead = operation === 'read' && subject.kind === 'organization'
+    && ['school', 'college', 'university'].includes(audience) && owner.roles.includes('learner');
+  if ((!allowed.length || !owner.roles.some(role => allowed.includes(role))) && !isEducationalLearnerRead) throw new SubscriptionExecutionDenied();
+  const refundedCancellation = refundCancellationFrom(take(refundsRead), id, product, subject);
+  const commerceFrozen = commerceFreezeFrom(take(freezesRead), id, product, subject);
   const lifecycleAccess = evaluateSubscriptionAccess(state, policy, Date.now());
+  const effectiveExecution: Record<string, unknown> = { ...execution, operationRoles };
   return { ...owner, ...stored, subject, productId: product, audience, subscriptionEndsAt, configuration: snapshot.configuration,
-    execution, authoringContext: snapshot.context, refundedCancellation, commerceFrozen,
+    execution: effectiveExecution, authoringContext: snapshot.context, refundedCancellation, commerceFrozen,
     access: refundedCancellation ? 'suspended' as const : commerceFrozen && lifecycleAccess === 'full' ? 'read_only' as const : lifecycleAccess };
 }
 
-/** Rules travel from the retained canonical revision; applications own action execution. */
-export async function subscriptionActionContext(env: Env, token: unknown, subscriptionId: unknown, productId: unknown) {
-  const context = await readSubscriptionExecution(env, token, subscriptionId, productId);
-  const configured = record(context.configuration.subscription_actions, 'actions', ['schemaVersion', 'bindings']);
+export function readSubscriptionActionBindings(value: unknown) {
+  const configured = record(value, 'actions', ['schemaVersion', 'bindings']);
   if (configured.schemaVersion !== 1) invalid('actions.schemaVersion', 'unsupported schema version');
   const seen = new Set<string>();
-  const bindings = array(configured.bindings, 'actions.bindings').map(value => {
+  return array(configured.bindings, 'actions.bindings').map(value => {
     const binding = record(value, 'actions.binding', ['actionKey', 'featureKey', 'mode', 'assessmentCategory', 'paymentRequired', 'acceptedValues', 'quota']);
     const actionKey = text(binding.actionKey, 'actions.actionKey');
     const result = {
@@ -175,6 +266,12 @@ export async function subscriptionActionContext(env: Env, token: unknown, subscr
     if (result.mode === 'read' && (result.quota || result.paymentRequired === true)) invalid('actions.binding', 'read actions cannot charge or reserve quota');
     return result;
   });
+}
+
+/** Rules travel from the retained canonical revision; applications own action execution. */
+export async function subscriptionActionContext(env: Env, token: unknown, subscriptionId: unknown, productId: unknown) {
+  const context = await readSubscriptionExecution(env, token, subscriptionId, productId);
+  const bindings = readSubscriptionActionBindings(context.configuration.subscription_actions);
   return { schemaVersion: 1 as const, actorId: context.actorId, state: context.state, access: context.access,
     audience: context.audience, activatedAt: context.activatedAt, subscriptionEndsAt: context.subscriptionEndsAt,
     actions: { schemaVersion: 1 as const, bindings } };
@@ -190,8 +287,7 @@ export async function prepareSubscriptionRetakeSettlement(env: Env, token: unkno
   const settlement = record(await readSettledRetake(context.database, settlementId, context.state.id, context.productId, context.subject, referenceId),
     'retake.settlement', ['id', 'quoteId', 'subscriptionId', 'productId', 'subject', 'purpose', 'referenceId', 'providerPaymentId', 'amountMinor', 'currency', 'settledAt']);
   const quoteId = uuid(settlement.quoteId, 'retake.quoteId');
-  const rows = await context.database.query<Record<string, unknown>>(
-    `subscription_commerce_quotes?select=quote&id=eq.${quoteId}&limit=2`, undefined, 'json-array');
+  const rows = await evidenceRows(context.database, 'subscription_commerce_quotes', `command->>id=eq.${quoteId}&limit=2`);
   if (rows.length !== 1) throw new Error('Retake purchase provenance unavailable');
   const quote = object(rows[0].quote, 'retake.quote');
   if (quote.id !== quoteId || quote.actorId !== context.actorId || quote.subscriptionId !== context.state.id
@@ -233,10 +329,9 @@ async function recipientFor(context: Awaited<ReturnType<typeof readSubscriptionE
 async function historicalCreditContext(context: Awaited<ReturnType<typeof readSubscriptionExecution>>, revisionId: unknown) {
   const revision = uuid(revisionId, 'history.revisionId');
   if (revision === context.state.revisionId) return context;
-  const operations = await context.database.query<Record<string, unknown>>(
-    'subscription_lifecycle_operations?select=kind,receipt'
-    + `&subscription_id=eq.${context.state.id}`
-    + `&or=(receipt->state->>revisionId.eq.${revision},receipt->decision->next->>revisionId.eq.${revision})&limit=1`, undefined, 'json-array');
+  const operations = await evidenceRows(context.database, 'subscription_lifecycle_operations',
+    `command->>subscription_id=eq.${context.state.id}`
+    + `&or=(command->receipt->state->>revisionId.eq.${revision},command->receipt->decision->next->>revisionId.eq.${revision})&limit=1`);
   if (!Array.isArray(operations) || operations.length !== 1) throw new SubscriptionExecutionDenied();
   const row = record(operations[0], 'history.operation', ['kind', 'receipt']);
   const receipt = object(row.receipt, 'history.receipt');
@@ -260,13 +355,30 @@ async function historicalCreditContext(context: Awaited<ReturnType<typeof readSu
     execution };
 }
 
+const recruiterResourceCreditActions = new Set(['recruiter.contact.unlock', 'recruiter.job.boost']);
+
+function assertResourceCreditAction(context: Awaited<ReturnType<typeof readSubscriptionExecution>>, actionKey: string, featureKey: string) {
+  if (context.subject.kind !== 'organization' || context.audience !== 'recruitment'
+    || !recruiterResourceCreditActions.has(actionKey)) throw new SubscriptionExecutionDenied();
+  const bindings = readSubscriptionActionBindings(context.configuration.subscription_actions);
+  if (!bindings.some(binding => binding.mode === 'write' && binding.actionKey === actionKey && binding.featureKey === featureKey)) {
+    throw new SubscriptionExecutionDenied();
+  }
+}
+
 export async function prepareSubscriptionCreditExecution(env: Env, token: unknown, productId: unknown, input: unknown, features: unknown) {
   const request = record(input, 'credit', ['kind', 'subscriptionId', 'recipientId', 'ruleId', 'occurrenceIndex', 'actionKey', 'poolKey', 'operationId', 'revisionId', 'cursor']);
-  const kind = choice(request.kind, 'credit.kind', ['allocate', 'refresh', 'consume', 'usage', 'replay', 'allocation_replay', 'history', 'history_pools']);
-  if (kind !== 'refresh' && Object.hasOwn(request, 'cursor')) invalid('credit.cursor', 'refresh only');
+  // Resource variants are invoked only over the trusted binding by the resource owner.
+  const kind = choice(request.kind, 'credit.kind', ['allocate', 'refresh', 'consume', 'usage', 'replay', 'allocation_replay', 'history', 'history_pools',
+    'resource_refresh', 'resource_consume']);
+  const refreshing = kind === 'refresh' || kind === 'resource_refresh';
+  if (!refreshing && Object.hasOwn(request, 'cursor')) invalid('credit.cursor', 'refresh only');
   const historical = kind === 'history' || kind === 'history_pools';
   if (!historical && Object.hasOwn(request, 'revisionId')) invalid('credit.revisionId', 'historical reads only');
-  const context = await readSubscriptionExecution(env, token, request.subscriptionId, productId, historical || kind === 'usage' ? 'read' : kind === 'replay' ? 'consume' : kind === 'allocation_replay' || kind === 'refresh' ? 'allocate' : kind);
+  const operation = historical || kind === 'usage' ? 'read'
+    : kind === 'replay' || kind === 'resource_refresh' || kind === 'resource_consume' ? 'consume'
+    : kind === 'allocation_replay' || kind === 'refresh' ? 'allocate' : kind;
+  const context = await readSubscriptionExecution(env, token, request.subscriptionId, productId, operation);
   if (historical) {
     if (context.access === 'suspended') throw new SubscriptionExecutionDenied();
     const allowed = kind === 'history_pools' ? ['kind', 'subscriptionId', 'revisionId'] : ['kind', 'subscriptionId', 'revisionId', 'poolKey', 'recipientId'];
@@ -287,8 +399,9 @@ export async function prepareSubscriptionCreditExecution(env: Env, token: unknow
   if (context.refundedCancellation || (context.policy.readOnlyDurationMs !== undefined && context.access === 'suspended')) throw new SubscriptionExecutionDenied();
   if (kind !== 'usage' && kind !== 'replay' && kind !== 'allocation_replay' && context.access !== 'full') throw new SubscriptionExecutionDenied();
   const common = { productId: context.productId, subscriptionId: context.state.id };
-  if (kind === 'allocate' || kind === 'allocation_replay' || kind === 'refresh') {
-    if (['actionKey', 'poolKey', 'operationId'].some(k => Object.hasOwn(request, k))) invalid('credit', 'fields do not apply to allocation');
+  if (kind === 'allocate' || kind === 'allocation_replay' || refreshing) {
+    if (['poolKey', 'operationId'].some(k => Object.hasOwn(request, k))
+      || (kind !== 'resource_refresh' && Object.hasOwn(request, 'actionKey'))) invalid('credit', 'fields do not apply to allocation');
     // The occurrence reader resolves the exact rule from the retained immutable bundle.
     const ruleId = uuid(request.ruleId, 'credit.ruleId');
     const credit = validateCreditAuthoringContext(context.authoringContext, context.configuration);
@@ -298,14 +411,22 @@ export async function prepareSubscriptionCreditExecution(env: Env, token: unknow
     const rule = staged.bundle.includedCredits.rules.find(value => value.id === ruleId);
     if (!rule) invalid('credit.ruleId', 'published allocation rule unavailable');
     const { recipient, pool } = await recipientFor(context, rule.poolKey, request.recipientId);
-    if (kind === 'refresh') {
+    if (refreshing) {
       if (Object.hasOwn(request, 'occurrenceIndex')) invalid('credit.refresh', 'refresh derives due occurrences');
+      if (kind === 'resource_refresh') {
+        assertResourceCreditAction(context, text(request.actionKey, 'credit.actionKey'), pool.featureKey);
+        if (recipient.kind !== 'organization' || request.cursor !== null || !rule.audiences.includes(context.audience)
+          || rule.cadence.kind !== 'subscription_period' || rule.expiry.kind !== 'allocation_period_end'
+          || rule.quantity.kind !== 'finite' || rule.quantity.value === 0) {
+          throw new SubscriptionExecutionDenied();
+        }
+      }
       const page = await prepareIncludedCreditRefresh(staged.bundle, registry,
         { ...common, planId: context.state.planId, revisionId: context.state.revisionId, ruleId, audience: context.audience,
           recipient, activatedAt: context.activatedAt, subscriptionEndsAt: context.subscriptionEndsAt,
           periodStartsAt: context.state.periodStartsAt, periodEndsAt: context.state.periodEndsAt,
           cursor: request.cursor === null ? 0 : integer(request.cursor, 'credit.cursor'), now: Date.now() }, credit.credit.timePolicies);
-      return { kind, actorId: context.actorId, ...page };
+      return { kind: 'refresh' as const, actorId: context.actorId, ...page };
     }
     const occurrence = await preparePublishedIncludedCreditOccurrence(context.database, context.state.planId,
       context.state.revisionId, context.productId, features, { ...common, planId: context.state.planId, revisionId: context.state.revisionId,
@@ -324,6 +445,12 @@ export async function prepareSubscriptionCreditExecution(env: Env, token: unknow
     return { kind, actorId: context.actorId, scope };
   }
   const actionKey = text(request.actionKey, 'credit.actionKey');
+  if (kind === 'resource_consume') {
+    if (recipient.kind !== 'organization') throw new SubscriptionExecutionDenied();
+    assertResourceCreditAction(context, actionKey, pool.featureKey);
+  } else if (recruiterResourceCreditActions.has(actionKey)) {
+    throw new SubscriptionExecutionDenied();
+  }
   if (kind === 'replay') return { kind, actorId: context.actorId, scope, actionKey,
     operationId: uuid(request.operationId, 'credit.operationId') };
   const tariffs = array(context.execution.consumptionTariffs, 'execution.consumptionTariffs').map(value =>
@@ -332,7 +459,7 @@ export async function prepareSubscriptionCreditExecution(env: Env, token: unknow
   if (matches.length !== 1) invalid('execution.tariff', 'action requires exactly one explicit tariff');
   const tariff = matches[0], amount = integer(tariff.amount, 'execution.tariff.amount', 1);
   if (amount > 2147483647) invalid('execution.tariff.amount', 'outside ledger integer range');
-  return { kind, actorId: context.actorId, command: { ...scope, operationId: uuid(request.operationId, 'credit.operationId'), amount,
+  return { kind: 'consume' as const, actorId: context.actorId, command: { ...scope, operationId: uuid(request.operationId, 'credit.operationId'), amount,
     actionKey, spendingOrder: choice(tariff.spendingOrder, 'execution.tariff.spendingOrder', ['expires_first', 'oldest_first']) } };
 }
 
@@ -381,12 +508,25 @@ export async function executeSubscriptionLifecycle(env: Env, token: unknown, pro
     if (canonical.productId !== context.productId || canonical.id !== rows[0].plan_id) throw new Error('Published target product differs');
     publishedRevisions.set(id, { planId: uuid(rows[0].plan_id, 'lifecycle.target.plan'), revisionId: id, productId: context.productId });
   }
-  // No invoice/approval owner exists for this path. Empty approval authority
-  // deliberately rejects approval-required operations, never fabricates approval.
+  // Approved changes into an earlier revision of a target's plan also approve the target.
+  // Only upgrades (to the paid quote revision) and downgrades (to the request target) are checked.
+  const revisionLineage = new Map<string, readonly string[]>();
+  const checked = operation === 'upgrade' ? quotes.values().next().value?.revisionId
+    : operation === 'downgrade' && request.targetRevisionId !== undefined ? uuid(request.targetRevisionId, 'lifecycle.target') : undefined;
+  const checkedRevision = checked === undefined ? undefined : publishedRevisions.get(checked);
+  if (checkedRevision) {
+    const [targetLineage, sourceLineage] = await Promise.all([
+      readRevisionLineage(context.database, checkedRevision.planId, checkedRevision.revisionId),
+      readRevisionLineage(context.database, context.state.planId, context.state.revisionId)]);
+    revisionLineage.set(checkedRevision.revisionId, targetLineage).set(context.state.revisionId, sourceLineage);
+  }
+  // No approval owner exists for this path (WS6: approval branches removed).
+  // Suspend/reactivate proceed without approval evidence; the empty map means
+  // a fabricated approvalId can never resolve to anything.
   // Paid evidence above must already exist in the completed payment owner's records.
   const domain = {
     now, actorId: context.actorId, subject: context.subject, allowedOperations: new Set([operation]),
-    quotes, settlements, captures, approvals: new Map<string, LifecycleApproval>(), publishedRevisions, revisionChanges: changes,
+    quotes, settlements, captures, approvals: new Map<string, LifecycleApproval>(), publishedRevisions, revisionChanges: changes, revisionLineage,
   };
   return commitSubscriptionLifecycle(context.database, uuid(operationId, 'lifecycle.operationId'), context.state, request, context.policy, domain);
 }

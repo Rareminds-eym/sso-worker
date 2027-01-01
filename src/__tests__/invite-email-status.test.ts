@@ -28,7 +28,7 @@ afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 function setup() {
     const db = new FakeInviteDb();
-    db.claims = { roles: ["college_admin"], products: [], membership_status: "active" } as never;
+    db.claims = { roles: ["college_admin"], products: [], permissions: ["member.invite"], membership_status: "active" } as never;
     const { env, sendEmail } = makeEnv();
     const { ctx, flush } = makeCtx();
     const caller = {

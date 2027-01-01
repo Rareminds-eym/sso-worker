@@ -1,3 +1,4 @@
+import { CommerceRejection } from './commerce';
 import { array, choice, integer, invalid, record, text, uuid } from './validation';
 
 export type LifecycleOperation = 'upgrade' | 'renew' | 'downgrade' | 'cancel' | 'expire' | 'payment_failed' | 'suspend' | 'reactivate';
@@ -84,13 +85,44 @@ export interface LifecycleContext {
   /** Authoritative policies loaded from the exact retained target publications. */
   targetPolicies?: ReadonlyMap<string, LifecyclePolicy>;
   revisionChanges: readonly { fromRevisionId: string; toRevisionId: string; operation: 'upgrade' | 'downgrade' }[];
+  /**
+   * Publication lineage of the current revision and of each change target: the revision and
+   * every earlier revision of the same plan (previous_revision_id chain). An approved change
+   * between earlier revisions also approves their later republications. Absent means the
+   * revision alone.
+   */
+  revisionLineage?: ReadonlyMap<string, readonly string[]>;
 }
 export interface LifecycleDecision {
   expectedVersion: number; expectedRevisionId: string; next: LifecycleState;
-  access: LifecycleAccess; retryAt: readonly number[];
+  access: LifecycleAccess;
   audit: { operation: LifecycleOperation; actorId: string; reason: string; at: number; policyId: string; policyVersion: number };
 }
 const operations: readonly LifecycleOperation[] = ['upgrade', 'renew', 'downgrade', 'cancel', 'expire', 'payment_failed', 'suspend', 'reactivate'];
+/**
+ * Whether an owner-published change approves moving from `from` to `to`. A change between
+ * earlier revisions of the two plans also approves their later republications, because
+ * republishing a plan keeps its approved upgrade and downgrade directions. Moving to an earlier
+ * revision of the current plan is never approved. The database applies the same rule.
+ */
+export function approvedRevisionChange(changes: LifecycleContext['revisionChanges'], from: string, to: string,
+  operation: 'upgrade' | 'downgrade', targetLineage?: readonly string[], sourceLineage?: readonly string[]) {
+  const targets = targetLineage ?? [to], sources = sourceLineage ?? [from];
+  if (targets[0] !== to || sources[0] !== from || sources.includes(to)) return false;
+  return changes.some(change => change.operation === operation && sources.includes(change.fromRevisionId) && targets.includes(change.toRevisionId));
+}
+/** The lineage of `revisionId` from its plan's publication events (revision_id, previous_revision_id). */
+export function revisionLineageFrom(rows: readonly { revision_id: unknown; previous_revision_id: unknown }[], revisionId: string): string[] {
+  const previous = new Map<string, string | null>();
+  for (const row of rows) {
+    const id = uuid(row.revision_id, 'lineage.revisionId');
+    previous.set(id, row.previous_revision_id === null || row.previous_revision_id === undefined ? null : uuid(row.previous_revision_id, 'lineage.previousRevisionId'));
+  }
+  const lineage = [revisionId];
+  // Only revisions published on the same plan extend the lineage (the database walks the same chain).
+  for (let at = previous.get(revisionId) ?? null; at !== null && previous.has(at) && !lineage.includes(at); at = previous.get(at) ?? null) lineage.push(at);
+  return lineage;
+}
 /** Explicit directions on either exact retained endpoint publication, never inferred from price/name. */
 export function publishedRevisionChanges(...configurations:readonly Record<string,unknown>[]) {
   const changes=configurations.flatMap(configuration=>configuration.subscription_revision_changes===undefined?[]
@@ -224,6 +256,27 @@ export function readSubscriptionLifecycleAccess(stateValue: unknown, policyValue
   return { state, policy, access: accessAt(state, policy, now) };
 }
 
+/** Reconstruct the lifecycle state object from subscriptions columns. */
+export function subscriptionStateFromColumns(row: Record<string, unknown>, policyValue: unknown): Record<string, unknown> {
+  const ms = (v: unknown): number | null => v === null || v === undefined ? null : Date.parse(String(v));
+  const finiteRetention = !!policyValue && typeof policyValue === 'object' && !Array.isArray(policyValue)
+    && 'readOnlyDurationMs' in (policyValue as Record<string, unknown>);
+  const state: Record<string, unknown> = {
+    id: row.id,
+    subject: row.is_organization_subscription === true
+      ? { kind: 'organization', id: row.organization_id } : { kind: 'user', id: row.user_id },
+    planId: row.plan_id, revisionId: row.plan_revision_id, productId: row.product_id,
+    version: row.lifecycle_version, status: row.status,
+    periodStartsAt: ms(row.subscription_start_date), periodEndsAt: ms(row.subscription_end_date),
+    trialEndsAt: ms(row.trial_ends_at), renewalEnabled: row.auto_renew,
+    cancelledAt: ms(row.cancelled_at), paymentFailedAt: ms(row.payment_failed_at),
+    scheduledChange: row.scheduled_change ?? null,
+  };
+  if (finiteRetention) state.downgradedAt = ms(row.downgraded_at);
+  if (typeof row.validity === 'string') state.validity = row.validity;
+  return state;
+}
+
 export function evaluateSubscriptionAccess(stateValue: unknown, policyValue: unknown, nowValue: unknown): LifecycleAccess {
   return readSubscriptionLifecycleAccess(stateValue, policyValue, nowValue).access;
 }
@@ -243,7 +296,9 @@ export function decideSubscriptionLifecycle(stateValue: unknown, requestValue: u
   const reason = text(request.reason, 'request.reason');
   if (!context.allowedOperations.has(operation)) invalid('request.operation', 'operation is not authorized in owner context');
   if (uuid(request.subscriptionId, 'request.subscriptionId') !== state.id || integer(request.expectedVersion, 'request.expectedVersion', 1) !== state.version
-    || uuid(request.expectedRevisionId, 'request.expectedRevisionId') !== state.revisionId) invalid('request', 'stale subscription version or revision');
+    || uuid(request.expectedRevisionId, 'request.expectedRevisionId') !== state.revisionId) {
+    throw new CommerceRejection('state_changed', 'stale subscription version or revision');
+  }
   if (!sameSubject(subject(request.subject, 'request.subject'), state.subject) || !sameSubject(subject(context.subject, 'context.subject'), state.subject)) invalid('request.subject', 'subscription subject mismatch');
   if (policy.productId !== state.productId) invalid('policy.productId', 'subscription product mismatch');
   const current = context.publishedRevisions.get(state.revisionId);
@@ -257,7 +312,6 @@ export function decideSubscriptionLifecycle(stateValue: unknown, requestValue: u
   const permitted = operation === 'upgrade' || operation === 'renew' ? ['quoteId', 'settlementId'] : operation === 'downgrade' ? ['targetRevisionId', 'timing'] : operation === 'suspend' || operation === 'reactivate' ? ['approvalId'] : [];
   for (const field of ['targetRevisionId', 'timing', 'quoteId', 'settlementId', 'approvalId']) if (request[field] !== undefined && !permitted.includes(field)) invalid(`request.${field}`, 'not applicable to operation');
   const next: LifecycleState = { ...state, version: integer(state.version + 1, 'next.version', 1) };
-  let retryAt: number[] = [];
   if (policy.billing === 'not_applicable' && (operation === 'renew' || operation === 'payment_failed'
     || (operation === 'downgrade' && request.timing === 'next_renewal'))) invalid('request.operation', 'operation is inapplicable to a non-billing offer');
   const startsPaidPeriod = operation === 'upgrade' && policy.billing === 'not_applicable';
@@ -289,7 +343,7 @@ export function decideSubscriptionLifecycle(stateValue: unknown, requestValue: u
     }
     if (integer(q.periodStartsAt, 'quote.periodStartsAt') > now || integer(q.periodEndsAt, 'quote.periodEndsAt') <= now || q.periodStartsAt >= q.periodEndsAt) invalid('quote.period', 'settled period must be active now');
     if (operation === 'upgrade') {
-      if (!context.revisionChanges.some(change => change.fromRevisionId === state.revisionId && change.toRevisionId === q.revisionId && change.operation === 'upgrade')) invalid('quote.revisionId', 'owner-approved upgrade transition required');
+      if (!approvedRevisionChange(context.revisionChanges, state.revisionId, q.revisionId, 'upgrade', context.revisionLineage?.get(q.revisionId), context.revisionLineage?.get(state.revisionId))) invalid('quote.revisionId', 'owner-approved upgrade transition required');
       if (state.status !== 'active' || q.revisionId === state.revisionId || state.scheduledChange !== null || now >= endAt(state)
         || (startsPaidPeriod ? q.periodStartsAt < state.periodStartsAt : q.periodStartsAt !== state.periodStartsAt || q.periodEndsAt !== state.periodEndsAt)) invalid('quote', 'upgrade must change current limits immediately within the current paid period');
     } else {
@@ -310,16 +364,16 @@ export function decideSubscriptionLifecycle(stateValue: unknown, requestValue: u
     const candidate = context.publishedRevisions.get(id);
     if (!candidate || candidate.revisionId !== id || candidate.productId !== state.productId || id === state.revisionId) invalid('request.targetRevisionId', 'different published revision in the same product required');
     const target = revision(candidate, 'publishedRevision');
-    if (!context.revisionChanges.some(change => change.fromRevisionId === state.revisionId && change.toRevisionId === target.revisionId && change.operation === 'downgrade')) invalid('request.targetRevisionId', 'owner-approved downgrade transition required');
+    if (!approvedRevisionChange(context.revisionChanges, state.revisionId, target.revisionId, 'downgrade', context.revisionLineage?.get(target.revisionId), context.revisionLineage?.get(state.revisionId))) invalid('request.targetRevisionId', 'owner-approved downgrade transition required');
     const timing = choice(request.timing, 'request.timing', ['next_renewal', 'immediate']);
-    if (timing === 'immediate') {
-      if (!policy.immediateDowngradeAllowed) invalid('request.timing', 'immediate downgrade is not allowed by policy');
-      Object.assign(next, target);
-      recordEffectiveDowngrade(next, policy, now);
-    } else {
-      if (state.periodEndsAt === null) invalid('request.timing', 'perpetual entry has no renewal boundary');
-      next.scheduledChange = { ...target, effectiveAt: endAt(state) };
-    }
+    // Owner decision: scheduled (next-renewal) downgrades are no longer
+    // created; there is no lifecycle runner to execute them. Downgrades
+    // apply immediately when policy allows. Pre-existing scheduledChange
+    // rows are still honored at renewal.
+    if (timing !== 'immediate') invalid('request.timing', 'scheduled downgrade is not supported');
+    if (!policy.immediateDowngradeAllowed) invalid('request.timing', 'immediate downgrade is not allowed by policy');
+    Object.assign(next, target);
+    recordEffectiveDowngrade(next, policy, now);
   } else if (operation === 'cancel') {
     if (state.periodEndsAt === null && policy.cancellationAccess === 'until_period_end') invalid('policy.cancellationAccess', 'perpetual cancellation needs explicit immediate access terms');
     if (state.cancelledAt !== null || ['pending', 'paused'].includes(state.status)) invalid('state', 'subscription cannot be cancelled from its current state');
@@ -331,23 +385,22 @@ export function decideSubscriptionLifecycle(stateValue: unknown, requestValue: u
   } else if (operation === 'payment_failed') {
     if (state.paymentFailedAt !== null || state.cancelledAt !== null || state.status === 'paused' || state.status === 'pending') invalid('state', 'payment failure is not a new eligible event');
     next.paymentFailedAt = now;
-    retryAt = policy.paymentRetryOffsetsMs.map(offset => addTime(now, offset, 'policy.paymentRetryOffsetsMs'));
+    // Owner decision (2026-12-09): payment failures are followed up manually.
+    // No retry schedule is computed and none exists on the decision wire;
+    // access restriction is computed read-time from paymentFailedAt.
+  } else if (operation === 'suspend') {
+    if (state.status === 'paused' || state.cancelledAt !== null) invalid('state', 'subscription cannot be suspended from its current state');
+    next.status = 'paused';
+  } else if (state.status === 'cancelled' && state.cancelledAt !== null) {
+    // Owner decision: reactivating a cancelled subscription inside its
+    // paid period resumes it; after period end a fresh purchase is required.
+    if (now >= endAt(state) || state.paymentFailedAt !== null) invalid('state', 'reactivation requires an unexpired cancelled subscription without unresolved payment failure');
+    Object.assign(next, { status: 'active', cancelledAt: null, renewalEnabled: state.periodEndsAt !== null ? true : next.renewalEnabled });
   } else {
-    const required = operation === 'suspend' ? policy.suspensionApprovalRequired : policy.reactivationApprovalRequired;
-    if (required || request.approvalId !== undefined) {
-      const approvalId = uuid(request.approvalId, 'request.approvalId');
-      const a = context.approvals.get(approvalId);
-      if (!a || a.id !== approvalId || a.subscriptionId !== state.id || !sameSubject(a.subject, state.subject) || a.stateVersion !== state.version || a.operation !== operation || a.actorId !== actorId || integer(a.validUntil, 'approval.validUntil') <= now) invalid('request.approvalId', 'matching live owner approval required');
-    }
-    if (operation === 'suspend') {
-      if (state.status === 'paused' || state.cancelledAt !== null) invalid('state', 'subscription cannot be suspended from its current state');
-      next.status = 'paused';
-    } else {
-      if (state.status !== 'paused' || now >= endAt(state) || state.cancelledAt !== null || state.paymentFailedAt !== null) invalid('state', 'reactivation requires an unexpired suspended subscription without unresolved payment failure');
-      next.status = 'active';
-    }
+    if (state.status !== 'paused' || now >= endAt(state) || state.cancelledAt !== null || state.paymentFailedAt !== null) invalid('state', 'reactivation requires an unexpired suspended subscription without unresolved payment failure');
+    next.status = 'active';
   }
   validateRetentionBinding(next, nextPolicy);
-  return { expectedVersion: state.version, expectedRevisionId: state.revisionId, next, access: accessAt(next, nextPolicy, now), retryAt,
+  return { expectedVersion: state.version, expectedRevisionId: state.revisionId, next, access: accessAt(next, nextPolicy, now),
     audit: { operation, actorId, reason, at: now, policyId: policy.id, policyVersion: policy.version } };
 }

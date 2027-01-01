@@ -7,7 +7,7 @@ import { generateRefreshToken, hashToken, verifyPassword } from "../lib/hash";
 import { signAccessToken } from "../lib/jwt";
 import { checkAccountLockout, clearFailedLogins, endpointRateLimit, recordFailedLogin } from "../lib/rate-limit";
 import { validateEmail } from "../lib/validate";
-import { resolveEffectiveRoles } from "../lib/roles";
+import { resolveEffectivePermissions, resolveEffectiveRoles } from "../lib/roles";
 import type { Env, JwtClaims, LoginBody, Membership, User } from "../types";
 
 // Pre-computed bcrypt hash (cost 12) for constant-time comparison
@@ -114,11 +114,7 @@ export async function performLogin(
     family_created_at: new Date().toISOString(),
   });
 
-  const effectiveRoles = resolveEffectiveRoles({
-    claims,
-    userMetadata: user.user_metadata,
-    fallbackRole: "learner",
-  });
+  const effectiveRoles = resolveEffectiveRoles({ claims });
 
   const accessToken = await signAccessToken(
     {
@@ -127,6 +123,7 @@ export async function performLogin(
       org_id: dbOrgId,
       roles: effectiveRoles,
       products: claims?.products ?? [],
+      permissions: resolveEffectivePermissions({ claims }),
       membership_status: claims?.membership_status ?? "active",
       is_email_verified: user.is_email_verified,
       user_metadata: user.user_metadata ?? {},

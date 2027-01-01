@@ -6,7 +6,7 @@ const with_ = (patch: Record<string, unknown>) => ({ ...configuration, ...patch 
 describe('owner tax policy', () => {
   it('loads the approved GST policy: 18%, Karnataka supplier, CGST+SGST or IGST, GST-exclusive display', () => {
     const tax = loadTaxPolicy();
-    expect(tax).toMatchObject({ kind: 'gst', rateBasisPoints: 1800, supplierStateCode: '29', priceDisplay: 'exclusive', supplierGstin: null, sacCode: null });
+    expect(tax).toMatchObject({ kind: 'gst', rateBasisPoints: 1800, supplierStateCode: '29', priceDisplay: 'exclusive', supplierGstin: '29AAJCR7343H1ZY', sacCode: null });
     expect(tax.intraState.map(c => c.name)).toEqual(['CGST', 'SGST']);
     expect(tax.interState).toEqual([{ name: 'IGST', rateBasisPoints: 1800 }]);
   });

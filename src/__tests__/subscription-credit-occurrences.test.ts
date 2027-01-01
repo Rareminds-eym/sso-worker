@@ -48,6 +48,34 @@ function prepare(options: { rule?: Record<string, unknown>; context?: Record<str
 }
 
 describe('included credit occurrence calendar', () => {
+  it('uses the registered calendar to bound a perpetual subscription without inventing a subscription end', async () => {
+    const perpetual = { subscriptionEndsAt: null, periodEndsAt: null, occurrenceIndex: 1 };
+    const result = await prepare({ context: perpetual });
+    expect(result).toMatchObject({ quantity: 10, startsAt: at('2026-02-28T12:34:56.789Z'),
+      endsAt: at('2026-03-31T12:34:56.789Z'), expiresAt: at('2026-03-31T12:34:56.789Z') });
+    expect(await prepare({ context: perpetual })).toEqual(result);
+  });
+  it.each([{ subscriptionEndsAt: null }, { periodEndsAt: null }])('rejects mismatched end dates %j', async context => {
+    await expect(prepare({ context })).rejects.toThrow('expected nonempty subscription period');
+  });
+  it('rejects a perpetual rule whose expiry explicitly requires a subscription end', async () => {
+    await expect(prepare({
+      context: { subscriptionEndsAt: null, periodEndsAt: null }, rule: { expiry: { kind: 'subscription_end' } },
+    })).rejects.toThrow('subscription-end expiry requires a finite subscription end');
+  });
+  it('clamps leap-day yearly anniversaries without drifting or reusing a monthly reference', async () => {
+    const activation = at('2024-02-29T12:34:56.789Z');
+    const perpetual = { activatedAt: activation, periodStartsAt: activation, periodEndsAt: null, subscriptionEndsAt: null };
+    const rule = { cadence: { kind: 'yearly', timePolicyId: timeId } };
+    const first = await prepare({ rule, context: perpetual });
+    const second = await prepare({ rule, context: { ...perpetual, occurrenceIndex: 1 } });
+    const fourth = await prepare({ rule, context: { ...perpetual, occurrenceIndex: 3 } });
+    expect(first.expiresAt).toBe(at('2025-02-28T12:34:56.789Z'));
+    expect(second.startsAt).toBe(first.expiresAt);
+    expect(fourth.expiresAt).toBe(at('2028-02-29T12:34:56.789Z'));
+    expect(first.referenceId).not.toBe((await prepare({ context: perpetual })).referenceId);
+    expect(await prepare({ rule, context: perpetual })).toEqual(first);
+  });
   it('uses calendar months independently of annual billing and preserves milliseconds', async () => {
     const result = await prepare();
     expect(result).toMatchObject({ quantity: 10, startsAt: at('2026-01-31T12:34:56.789Z'),
@@ -234,7 +262,7 @@ describe('allocation identity and strict boundary', () => {
 
   it.each(['activation', 'subscription_period'])('rejects nonzero occurrence index for %s', async kind => {
     await expect(prepare({ rule: { cadence: { kind }, expiry: { kind: 'subscription_end' } }, context: { occurrenceIndex: 1 } }))
-      .rejects.toThrow('only monthly cadence');
+      .rejects.toThrow('only calendar cadence');
   });
 
   it('rejects unresolved negotiated quantities rather than guessing a usable allocation', async () => {

@@ -43,6 +43,7 @@ class MemoryAuthorityDb implements DbClient {
 
     async mutate<T>(): Promise<T> { throw new Error("Unexpected mutate"); }
     async update(): Promise<void> { throw new Error("Unexpected update"); }
+    async remove(): Promise<void> { throw new Error("Unexpected remove"); }
     async bulkInsert<T>(): Promise<T[]> { return []; }
 
     private matchSessions(path: string): MemorySession[] {

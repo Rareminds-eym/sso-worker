@@ -45,10 +45,8 @@ export async function publishCommittedSubscriptions(database: Database, queue: Q
       ? { kind: 'organization' as const, id: uuid(row.organization_id, 'sync.organizationId') }
       : { kind: 'user' as const, id: user };
     const current = await readSubscriptionLifecycle(database, String(row.id), uuid(row.product_id, 'sync.productId'), subject);
-    const projected = row.lifecycle_state;
     if (current.state.revisionId !== row.plan_revision_id || current.state.planId !== row.plan_id
-      || current.state.status !== row.status || !projected || typeof projected !== 'object'
-      || !('version' in projected) || projected.version !== current.state.version) throw new Error('Subscription sync revision differs');
+      || current.state.status !== row.status || row.lifecycle_version !== current.state.version) throw new Error('Subscription sync revision differs');
   }
   for (const row of rows) publishSyncEvent(queue, ctx, event, row);
 }

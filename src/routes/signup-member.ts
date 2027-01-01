@@ -12,7 +12,7 @@ import { endpointRateLimit } from "../lib/rate-limit";
 import { generateVerificationEmailTemplate } from "../lib/email-templates";
 import { publishSyncEvent } from "../lib/sync-queue";
 import { resolveAppUrl, validateEmail, validatePassword, validateRedirectUrl } from "../lib/validate";
-import { resolveEffectiveRoles } from "../lib/roles";
+import { resolveEffectivePermissions, resolveEffectiveRoles } from "../lib/roles";
 import type { Env, JwtClaims, SignupMemberBody } from "../types";
 
 /**
@@ -135,11 +135,7 @@ async function signupMemberImpl(
       family_created_at: new Date().toISOString(),
     });
 
-    const effectiveRoles = resolveEffectiveRoles({
-      claims,
-      explicitRole: params.role,
-      fallbackRole: "member",
-    });
+    const effectiveRoles = resolveEffectiveRoles({ claims });
 
     const accessToken = await signAccessToken(
       {
@@ -148,6 +144,7 @@ async function signupMemberImpl(
         org_id: (result.org_id && result.org_id.length > 0) ? result.org_id : PLATFORM_ORG_ID,
         roles: effectiveRoles,
         products: claims?.products ?? [],
+        permissions: resolveEffectivePermissions({ claims }),
         membership_status: claims?.membership_status ?? "active",
         is_email_verified: isEmailVerified,
         user_metadata: params.user_metadata ?? {},

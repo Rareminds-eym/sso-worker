@@ -6,16 +6,20 @@
 
 import { markBatchFailed, recordRowError, updateBatchProgress } from "../lib/batch-kv";
 import { db } from "../lib/db";
+import { fetchWithTimeout } from "../lib/fetch-timeout";
 import { getErrorMessage } from "../lib/error-utils";
 import { recordSubscriptionCommerceCapture } from "../lib/subscriptions/commerce-persistence";
+import { evidenceRows } from "../lib/subscriptions/operations-read";
 import type { Env, MessageBatch, QueueMessage } from "../types";
 import {
 	BULK_CREATE_MESSAGE_TYPES,
 	BULK_PARSE_MESSAGE_TYPES,
 	handleCreateFacultyBatch,
 	handleCreateLearnerBatch,
+	handleCreateTeacherBatch,
 	handleParseCsvQueue,
 	handleParseFacultyCsvQueue,
+	handleParseTeacherCsvQueue,
 	learnerBulkImport,
 } from "./bulk-import-adapters";
 import type { BatchCreateMessage, CsvParseMessage } from "./bulk-import-handlers";
@@ -74,6 +78,14 @@ const BULK_IMPORT_HANDLERS: Record<string, BulkImportRegistration> = {
 	"create-faculty-batch": {
 		isMessage: (body) => isBatchCreateMessage(body, "faculties"),
 		handle: handleCreateFacultyBatch as unknown as BulkImportRegistration["handle"],
+	},
+	"parse-teacher-csv": {
+		isMessage: isCsvParseMessage,
+		handle: handleParseTeacherCsvQueue as unknown as BulkImportRegistration["handle"],
+	},
+	"create-teacher-batch": {
+		isMessage: (body) => isBatchCreateMessage(body, "teachers"),
+		handle: handleCreateTeacherBatch as unknown as BulkImportRegistration["handle"],
 	},
 };
 
@@ -223,11 +235,8 @@ async function handlePaymentEvent(
 		if (typeof orderId !== "string" || !/^order_[A-Za-z0-9]+$/.test(orderId)) {
 			throw new Error("Payment capture order identity unavailable");
 		}
-		const quotes = await database.query<{ provider_order_id: string }>(
-			`subscription_commerce_quotes?select=provider_order_id&provider_order_id=eq.${encodeURIComponent(orderId)}&limit=2`,
-			undefined, "json-array",
-		);
-		if (!Array.isArray(quotes) || quotes.length > 1
+		const quotes = await evidenceRows(database, "subscription_commerce_quotes", `command->>provider_order_id=eq.${encodeURIComponent(orderId)}&limit=2`);
+		if (quotes.length > 1
 			|| quotes.some(quote => quote.provider_order_id !== orderId)) {
 			throw new Error("Payment capture quote identity differs");
 		}
@@ -247,6 +256,55 @@ async function handlePaymentEvent(
 		if (Object.hasOwn(order.notes, "subscription_quote_id")) {
 			throw new Error("Canonical payment order is awaiting retained quote acknowledgement");
 		}
+	}
+
+	// Legacy (non-canonical) payment orders dispatch to SkillPassport
+	// fulfillment immediately at queue time. The events row remains the
+	// idempotency ledger: completed rows never redispatch, while
+	// processing rows may redispatch on queue redelivery. (The scheduled
+	// cron now only drains 'received' rows stored by other producers.)
+	if (eventType === "payment.captured" || eventType === "order.paid") {
+		if (!env.SKILLPASSPORT_URL || !env.INTERNAL_WEBHOOK_SECRET) {
+			throw new Error("SKILLPASSPORT URL or INTERNAL_WEBHOOK_SECRET not configured. Cannot dispatch webhook.");
+		}
+		const existing = await database.queryOne(
+			`events?event_id=eq.${encodeURIComponent(eventId)}`,
+		);
+		if (existing && (existing as { status?: unknown }).status === "completed") {
+			console.log(`[SSO] Event ${eventId} already processed`);
+			message.ack();
+			return;
+		}
+		if (!existing) {
+			await database.mutate("events", {
+				event_id: eventId,
+				event_type: eventType,
+				status: "processing",
+				payload: body.payload || {},
+				user_id: body.user_id || null,
+				subscription_id: body.subscription_id || null,
+				razorpay_payment_id: body.razorpay_payment_id || null,
+			});
+		}
+		const dispatchResponse = await fetchWithTimeout(`${env.SKILLPASSPORT_URL}/api/internal/webhooks/payment`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"Authorization": `Bearer ${env.INTERNAL_WEBHOOK_SECRET}`,
+				"X-Webhook-Event": eventType,
+			},
+			body: JSON.stringify(body.payload || {}),
+		}, 10000);
+		if (!dispatchResponse.ok) {
+			const resBody = await dispatchResponse.text();
+			throw new Error(`Fulfillment failed with status ${dispatchResponse.status}: ${resBody}`);
+		}
+		await database.update("events", { event_id: `eq.${encodeURIComponent(eventId)}` }, {
+			status: "completed",
+			processed_at: new Date().toISOString(),
+		});
+		message.ack();
+		return;
 	}
 
 	// Idempotency check

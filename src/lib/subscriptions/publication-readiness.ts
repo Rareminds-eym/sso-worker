@@ -3,7 +3,55 @@ import { readPlanAuthoringSnapshot, type PlanAuthoringContext } from './authorin
 import type { CreditPolicyRegistry } from './credit-policy';
 import { validateSubscriptionLifecyclePolicy } from './lifecycle';
 import { readPlanRevisionBundle, validatePlanRevisionBundle, type PlanRevisionBundle, type StagedPlanRevisionBundle } from './revision-bundle';
-import { array, invalid, record, text } from './validation';
+import { array, choice, integer, invalid, record, text } from './validation';
+
+const addOnFeatureKeys = ['institution_recruiter_access', 'lms_api_integration', 'course_lte_assignments'] as const;
+export const publicationPresentationKeys = ['schemaVersion', 'priceLabel', 'taxInclusive', 'badge', 'copy', 'salesStartingPrice', 'courseLtePreview', 'addOnFeatureKeys', 'featureDisclosures'] as const;
+
+export function readFeatureDisclosures(value: Record<string, unknown>) {
+  if (value.featureDisclosures === undefined) return undefined;
+  const path = 'publication.presentation.featureDisclosures';
+  const disclosures = array(value.featureDisclosures, path).map(raw => {
+    const item = record(raw, path, ['featureKey', 'description']);
+    const description = text(item.description, `${path}.description`);
+    if (description.length > 200) invalid(path, 'disclosure is too long');
+    return { featureKey: text(item.featureKey, `${path}.featureKey`), description };
+  });
+  if (!disclosures.length || new Set(disclosures.map(item => item.featureKey)).size !== disclosures.length) invalid(path, 'expected distinct disclosures');
+  return disclosures;
+}
+
+export function readAddOnFeatureKeys(value: Record<string, unknown>) {
+  if (value.addOnFeatureKeys === undefined) return undefined;
+  const path = 'publication.presentation.addOnFeatureKeys';
+  const keys = array(value.addOnFeatureKeys, path).map(key => choice(key, path, addOnFeatureKeys));
+  if (value.schemaVersion !== 1 || !keys.length || new Set(keys).size !== keys.length) invalid(path, 'expected distinct add-on features');
+  return keys;
+}
+
+export function readCourseLtePreview(value: Record<string, unknown>) {
+  if (value.courseLtePreview === undefined) return undefined;
+  if (value.schemaVersion !== 1) invalid('publication.presentation', 'unsupported schema version');
+  return choice(value.courseLtePreview, 'publication.presentation.courseLtePreview', ['preview_only', 'sample_listing'] as const);
+}
+
+/** A public floor is informational money, not a PriceOption or an executable quote. */
+export function readSalesStartingPrice(presentation: unknown) {
+  if (presentation === undefined) return undefined;
+  const value = record(presentation, 'publication.presentation', publicationPresentationKeys);
+  if (value.salesStartingPrice === undefined) return undefined;
+  const path = 'publication.presentation.salesStartingPrice';
+  const price = record(value.salesStartingPrice, path, ['currency', 'minorUnit', 'amountMinor', 'intervalUnit']);
+  const currency = text(price.currency, `${path}.currency`);
+  const minorUnit = integer(price.minorUnit, `${path}.minorUnit`);
+  if (value.schemaVersion !== 1 || value.priceLabel !== 'starting_at' || !/^[A-Z]{3}$/.test(currency) || minorUnit > 20) {
+    invalid(path, 'invalid public starting price');
+  }
+  return {
+    currency, minorUnit, amountMinor: integer(price.amountMinor, `${path}.amountMinor`, 1),
+    intervalUnit: choice(price.intervalUnit, `${path}.intervalUnit`, ['month', 'year'] as const),
+  };
+}
 
 interface PublicationCoverage {
   readonly featureKeys: readonly string[];
@@ -68,6 +116,31 @@ export function validatePlanPublicationCompleteness(
   const coverage = requiredCoverage(configuration, context, registry);
   const bundle = validatePlanRevisionBundle(value, registry);
   const { draft } = bundle;
+  const presentation = configuration.subscription_presentation === undefined ? undefined
+    : record(configuration.subscription_presentation, 'publication.presentation', publicationPresentationKeys);
+  for (const { featureKey } of (presentation && readFeatureDisclosures(presentation)) ?? []) {
+    if (!draft.features.some(feature => feature.key === featureKey && feature.enabled)) {
+      invalid('publication.presentation.featureDisclosures', 'disclosure requires an enabled published feature');
+    }
+  }
+  for (const key of (presentation && readAddOnFeatureKeys(presentation)) ?? []) {
+    const grant = draft.features.find(feature => feature.key === key);
+    const matches = key === 'course_lte_assignments'
+      ? grant?.type === 'numeric_limit' && grant.enabled && grant.limit.kind === 'finite' && grant.limit.value > 0
+      : grant?.type === 'enum' && !grant.enabled;
+    if (!matches) invalid('publication.presentation.addOnFeatureKeys', 'add-on disclosure differs from the base grant');
+  }
+  if (presentation && readCourseLtePreview(presentation)) {
+    const assignments = draft.features.find(feature => feature.key === 'course_lte_assignments');
+    if (assignments?.type !== 'numeric_limit' || assignments.enabled || assignments.limit.kind !== 'finite' || assignments.limit.value !== 0) {
+      invalid('publication.presentation.courseLtePreview', 'a preview must not replace or grant an assignment allowance');
+    }
+  }
+  const salesStartingPrice = readSalesStartingPrice(configuration.subscription_presentation);
+  if (salesStartingPrice && (draft.purchaseMode !== 'contact_sales' || draft.prices.length !== 0
+    || registry.catalog.currencies.get(salesStartingPrice.currency) !== salesStartingPrice.minorUnit)) {
+    invalid('publication.presentation.salesStartingPrice', 'display-only starting money requires a negotiated offer and registered currency');
+  }
   if (draft.plan.id !== context.plan.id || draft.plan.code !== context.plan.code
     || draft.plan.productId !== context.plan.productId) invalid('publication.plan', 'canonical identity differs');
   // Free activation initializes lifecycle state atomically. Certify its required
@@ -92,15 +165,3 @@ export function validatePlanPublicationCompleteness(
   return bundle;
 }
 
-/** Read-only preparation against a persisted immutable revision. Performs no RPC, activation or retry. */
-export async function readPlanPublicationCompleteness(
-  client: { query: (...args: Parameters<DbClient['query']>) => Promise<unknown[]> },
-  planId: string, revisionId: string, registry: CreditPolicyRegistry,
-): Promise<StagedPlanRevisionBundle> {
-  const { context, configuration } = await readPlanAuthoringSnapshot(client, planId);
-  // Reject absent or invalid coverage before loading immutable terms.
-  requiredCoverage(configuration, context, registry);
-  const staged = await readPlanRevisionBundle(client, revisionId, registry);
-  validatePlanPublicationCompleteness(staged.bundle, context, configuration, registry);
-  return staged;
-}

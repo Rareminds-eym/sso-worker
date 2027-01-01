@@ -10,7 +10,9 @@ const user = '10000000-0000-4000-8000-000000000001';
 const product = '20000000-0000-4000-8000-000000000001';
 const row = { id: '30000000-0000-4000-8000-000000000001', user_id: user, organization_id: null,
   is_organization_subscription: false, product_id: product, plan_id: '40000000-0000-4000-8000-000000000001',
-  plan_revision_id: '50000000-0000-4000-8000-000000000001', lifecycle_state: { version: 1 },
+  plan_revision_id: '50000000-0000-4000-8000-000000000001', lifecycle_version: 1,
+  trial_ends_at: null, payment_failed_at: null, scheduled_change: null, downgraded_at: null, validity: null,
+  auto_renew: true, cancelled_at: null,
   lifecycle_policy: { schemaVersion: 1 }, lifecycle_activated_at: '2026-11-22T00:00:00Z', status: 'active',
   features: [], plan_type: 'synthetic', plan_amount: 0, billing_cycle: 'none', subscription_start_date: null,
   subscription_end_date: null, updated_at: '2026-11-22T00:00:00Z', created_at: '2026-11-22T00:00:00Z', plan_code: 'synthetic' };
@@ -24,7 +26,7 @@ beforeEach(() => {
 describe('LTE subscription snapshot revision transport', () => {
   it('retains the binding only after current owner validation', async () => {
     expect(await getLteSubscriptionSnapshot({} as Env, user)).toMatchObject({ plan_revision_id: row.plan_revision_id,
-      lifecycle_state: row.lifecycle_state, lifecycle_policy: row.lifecycle_policy, lifecycle_activated_at: row.lifecycle_activated_at });
+      lifecycle_state: expect.objectContaining({ version: 1, id: row.id }), lifecycle_policy: row.lifecycle_policy, lifecycle_activated_at: row.lifecycle_activated_at });
     expect(readSubscriptionLifecycle).toHaveBeenCalledWith(expect.anything(), row.id, product, { kind: 'user', id: user });
   });
   it('surfaces a changed owner version', async () => {

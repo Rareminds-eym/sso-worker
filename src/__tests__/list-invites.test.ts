@@ -18,7 +18,7 @@ const SEEDED_TOKEN = "super-secret-seeded-token";
 
 function setup(tokenRoles: string[] = ["member"], verify?: () => Promise<AccessTokenPayload>) {
     const db = new FakeInviteDb();
-    db.claims = { roles: ["college_admin"], products: [], membership_status: "active" } as never;
+    db.claims = { roles: ["college_admin"], products: [], permissions: ["member.invite"], membership_status: "active" } as never;
     const { env } = makeEnv();
     const { ctx } = makeCtx();
     const caller = {
@@ -36,8 +36,11 @@ function setup(tokenRoles: string[] = ["member"], verify?: () => Promise<AccessT
     return { db, list };
 }
 
-function dbClaims(db: FakeInviteDb, roles: string[], membership_status: "active" | "suspended" = "active") {
-    db.claims = { roles, products: [], membership_status } as never;
+function dbClaims(
+    db: FakeInviteDb, roles: string[], membership_status: "active" | "suspended" = "active",
+    permissions: string[] = ["member.invite"],
+) {
+    db.claims = { roles, products: [], permissions, membership_status } as never;
 }
 
 const iso = (offsetMs: number) => new Date(NOW + offsetMs).toISOString();
@@ -100,6 +103,12 @@ describe("listInvites: admin-only gate", () => {
         const { db, list } = setup();
         dbClaims(db, ["admin"], "suspended");
         expect((await list()).kind).toBe("rejected");
+    });
+    it("denies an admin role whose membership lacks member.invite", async () => {
+        const { db, list } = setup();
+        dbClaims(db, ["school_admin"], "active", []);
+        expect(await list()).toEqual({ kind: "rejected", correlationId, code: "authorization_denied" });
+        expect(db.queryPaths.filter((p) => p.startsWith("invites"))).toHaveLength(0);
     });
 
     it("database roles win over token roles", async () => {

@@ -6,6 +6,7 @@ export interface DbClient {
   queryOne<T = unknown>(path: string, options?: RequestInit): Promise<T | null>;
   mutate<T = unknown>(table: string, body: Record<string, unknown>, method?: string): Promise<T>;
   update(table: string, filter: Record<string, string>, body: Record<string, unknown>): Promise<void>;
+  remove(table: string, filter: Record<string, string>): Promise<void>;
   rpc<T = unknown>(fn: string, args?: Record<string, unknown>): Promise<T>;
   rpc(fn: string, args: Record<string, unknown>, responseShape: 'void'): Promise<void>;
   bulkInsert<T = unknown>(table: string, data: unknown[]): Promise<T[]>;
@@ -32,10 +33,35 @@ export function db(env: Env): DbClient {
     return { signal: controller.signal, clear: () => clearTimeout(timer) };
   }
 
+  /**
+   * workerd's fetch() surfaces dropped connections as a hard throw
+   * (`Network connection lost`, `{ retryable: true }`) with no built-in retry.
+   * One flaky packet otherwise fails the whole request; retry transient
+   * network errors up to 3 attempts with a short backoff, but only for
+   * calls that are safe to repeat (never a POST such as insert or rpc).
+   */
+  async function fetchWithRetry(input: string, init: RequestInit): Promise<Response> {
+    // A dropped connection may follow a committed write, so only repeat calls
+    // that are safe to repeat; a retried POST (insert, rpc) could run twice.
+    const method = (init.method ?? 'GET').toUpperCase();
+    const maxAttempts = ['GET', 'HEAD', 'PATCH', 'DELETE'].includes(method) ? 3 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await fetch(input, init);
+      } catch (err) {
+        const retryable = (err as { retryable?: boolean })?.retryable === true
+          || /network connection lost/i.test(err instanceof Error ? err.message : String(err));
+        if (!retryable || attempt === maxAttempts) throw err;
+        await new Promise((r) => setTimeout(r, 150 * attempt));
+      }
+    }
+    throw new Error('unreachable');
+  }
+
   async function query<T = unknown>(path: string, options: RequestInit = {}, responseShape?: 'json-array'): Promise<T[]> {
     const { signal, clear } = withTimeout();
     try {
-      const res = await fetch(`${base}/${path}`, {
+      const res = await fetchWithRetry(`${base}/${path}`, {
         ...options,
         signal,
         headers: { ...headers, ...(options.headers as Record<string, string>) },
@@ -72,7 +98,7 @@ export function db(env: Env): DbClient {
   ): Promise<T> {
     const { signal, clear } = withTimeout();
     try {
-      const res = await fetch(`${base}/${table}`, {
+      const res = await fetchWithRetry(`${base}/${table}`, {
         method,
         signal,
         headers: { ...headers, Prefer: "return=representation" },
@@ -118,7 +144,7 @@ export function db(env: Env): DbClient {
 
     const { signal, clear } = withTimeout();
     try {
-      const res = await fetch(`${base}/${table}?${qs}`, {
+      const res = await fetchWithRetry(`${base}/${table}?${qs}`, {
         method: "PATCH",
         signal,
         headers: { ...headers, Prefer: "return=minimal" },
@@ -139,7 +165,7 @@ export function db(env: Env): DbClient {
   async function rpc<T = unknown>(fn: string, args: Record<string, unknown> = {}, responseShape?: 'void'): Promise<T | void> {
     const { signal, clear } = withTimeout();
     try {
-      const res = await fetch(`${rpcBase}/${fn}`, {
+      const res = await fetchWithRetry(`${rpcBase}/${fn}`, {
         method: "POST",
         signal,
         headers: { ...headers, Prefer: "return=representation" },
@@ -170,7 +196,7 @@ export function db(env: Env): DbClient {
     
     const { signal, clear } = withTimeout();
     try {
-      const res = await fetch(`${base}/${table}`, {
+      const res = await fetchWithRetry(`${base}/${table}`, {
         method: "POST",
         signal,
         headers: { ...headers, Prefer: "return=representation" },
@@ -186,5 +212,26 @@ export function db(env: Env): DbClient {
     }
   }
 
-  return { query, queryOne, mutate, update, rpc, bulkInsert };
+  /** Delete rows matching a PostgREST filter (values are raw filter expressions, e.g. `eq.<id>`). */
+  async function remove(table: string, filter: Record<string, string>): Promise<void> {
+    const qs = Object.entries(filter)
+      .map(([col, expr]) => `${encodeURIComponent(col)}=${encodeURIComponent(expr)}`)
+      .join("&");
+    const { signal, clear } = withTimeout();
+    try {
+      const res = await fetchWithRetry(`${base}/${table}?${qs}`, {
+        method: "DELETE",
+        signal,
+        headers: { ...headers, Prefer: "return=minimal" },
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`DB delete failed [${res.status}]: ${text}`);
+      }
+    } finally {
+      clear();
+    }
+  }
+
+  return { query, queryOne, mutate, update, remove, rpc, bulkInsert };
 }

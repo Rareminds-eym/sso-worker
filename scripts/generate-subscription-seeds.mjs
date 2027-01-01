@@ -139,16 +139,16 @@ export function renderSeeds(catalog) {
     ['operation_id', 'product_id', 'actor_id', 'command', 'receipt', 'adopted_at'], { conflict: 'operation_id', immutable: true });
   sso += retirement(catalog, 'plans') + 'COMMIT;\n';
 
-  const cache = catalog.sso.plans.map(plan => ({ ...plan, ...catalog.application.cacheMetadata.find(p => p.id === plan.id), auth_updated_at: plan.updated_at }));
   // Existing feature UUIDs are generated during earlier migrations. Preserve every legacy FK and
   // resolve immutable projection feature IDs by the authoritative feature key in this database.
-  let app = header + records('plans_cache', cache, [...planColumns, 'plan_family', 'hierarchy_order', 'auth_updated_at']);
+  // plans_cache was retired (WS3): the catalog seed must not write shadow tables.
+  let app = header;
   app += records('features', catalog.application.features, ['id', 'feature_key', 'display_name', 'feature_type', 'category', 'description', 'value_options'], { conflict: 'feature_key', preserve: ['id'] });
   app += `DO $projections$ DECLARE item jsonb; payload jsonb; stored public.subscription_plan_projections%ROWTYPE; BEGIN\n  FOR item IN SELECT value FROM jsonb_array_elements(${literal(catalog.application.projections)}) LOOP\n    SELECT jsonb_set(item->'projection', '{entitlements}', jsonb_agg(e.value || jsonb_build_object('feature_id', f.id) ORDER BY e.ordinality)) INTO payload\n    FROM jsonb_array_elements(item#>'{projection,entitlements}') WITH ORDINALITY e(value, ordinality)\n    JOIN jsonb_to_recordset(${literal(catalog.application.features)}) original(id uuid, feature_key text) ON original.id = (e.value->>'feature_id')::uuid\n    JOIN public.features f ON f.feature_key = original.feature_key;\n    IF payload IS NULL OR jsonb_array_length(payload->'entitlements') <> jsonb_array_length(item#>'{projection,entitlements}')\n    THEN RAISE EXCEPTION 'Subscription seed feature mapping incomplete'; END IF;\n    PERFORM public.stage_subscription_plan_projection(payload, (item->>'product_id')::uuid, (item->>'staged_by')::uuid);\n    SELECT * INTO STRICT stored FROM public.subscription_plan_projections WHERE revision_id = (item->>'revision_id')::uuid;\n    IF stored.projection IS DISTINCT FROM payload OR stored.staged_by::text IS DISTINCT FROM item->>'staged_by'\n    THEN RAISE EXCEPTION 'Subscription seed projection readback differs'; END IF;\n  END LOOP;\nEND $projections$;\n`;
   // Existing quota/manifest readers use this table. Materialize only current publications,
   // from the staged, UUID-remapped payloads rather than inventing another feature matrix.
   app += `WITH current_grants AS (\n  SELECT e.* FROM jsonb_to_recordset(${literal(catalog.sso.publications)}) publication(plan_id uuid, revision_id uuid)\n  JOIN public.subscription_plan_projections p ON p.revision_id = publication.revision_id AND p.plan_id = publication.plan_id\n  CROSS JOIN LATERAL jsonb_populate_recordset(NULL::public.plan_entitlements, p.projection->'entitlements') e\n)\nINSERT INTO public.plan_entitlements(plan_id, feature_id, is_enabled, value_numeric, value_text)\nSELECT plan_id, feature_id, is_enabled, value_numeric, value_text FROM current_grants\nON CONFLICT (plan_id, feature_id) DO UPDATE SET is_enabled = EXCLUDED.is_enabled,\n  value_numeric = EXCLUDED.value_numeric, value_text = EXCLUDED.value_text;\n`;
-  app += retirement(catalog, 'plans_cache') + 'COMMIT;\n';
+  app += 'COMMIT;\n';
   return { 'sso-worker': sso, skillpassport: app };
 }
 

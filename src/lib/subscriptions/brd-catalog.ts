@@ -171,10 +171,3 @@ export function loadBrdCatalog(): BrdCatalog {
   return validateBrdCatalog(configuration);
 }
 
-/** Lookup only by source reference; display names have no selection or permission semantics. */
-export function readBrdCatalogProfile(catalog: BrdCatalog, reference: string): BrdCatalogProfile {
-  const key = text(reference, 'brdCatalog.reference');
-  const matches = catalog.profiles.filter(value => value.reference === key);
-  if (matches.length !== 1) invalid('brdCatalog.reference', 'source profile must resolve exactly once');
-  return matches[0];
-}
